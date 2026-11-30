@@ -4,7 +4,8 @@
  * Usage:
  *   - In HTML, mark elements with `data-i18n="key"` (or
  *     `data-i18n-placeholder`, `data-i18n-title`, `data-i18n-aria-label`,
- *     `data-i18n-html` for elements that need raw HTML).
+ *     `data-i18n-html` for strings that contain `<em>` emphasis; no other
+ *     markup is parsed).
  *   - Call `applyDom()` once on load and again whenever the locale changes.
  *   - In JS, use `t('key', { name: 'Mina' })` for dynamic strings.
  *
@@ -149,12 +150,32 @@ export function t(key, params) {
   return interpolate(raw, params);
 }
 
+/**
+ * Build nodes for a `*_html` string without parsing HTML. Only `<em>` is
+ * honoured; everything else is inserted as text.
+ */
+function toEmphasisNodes(str) {
+  const nodes = [];
+  const parts = str.split(/<em>(.*?)<\/em>/);
+  parts.forEach((part, i) => {
+    if (!part) return;
+    if (i % 2 === 1) {
+      const em = document.createElement('em');
+      em.textContent = part;
+      nodes.push(em);
+    } else {
+      nodes.push(document.createTextNode(part));
+    }
+  });
+  return nodes;
+}
+
 export function applyDom(root = document) {
   root.querySelectorAll('[data-i18n]').forEach((el) => {
     el.textContent = t(el.dataset.i18n);
   });
   root.querySelectorAll('[data-i18n-html]').forEach((el) => {
-    el.innerHTML = t(el.dataset.i18nHtml);
+    el.replaceChildren(...toEmphasisNodes(t(el.dataset.i18nHtml)));
   });
   root.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
     el.placeholder = t(el.dataset.i18nPlaceholder);

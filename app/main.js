@@ -12,7 +12,8 @@ configureOrt(ort);
 // the Hugging Face CDN so the 380 MB of model assets aren't shipped with
 // the deploy. Both static hosts cap files at 100 MB; the vector_estimator
 // model alone is 244 MB.
-const HF_CDN_BASE = 'https://huggingface.co/Supertone/supertonic-3/resolve/main';
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const HF_CDN_BASE ='https://huggingface.co/Supertone/supertonic-3/resolve/main';
 const ASSETS_BASE = import.meta.env.PROD ? HF_CDN_BASE : 'assets';
 const ONNX_BASE = `${ASSETS_BASE}/onnx`;
 
@@ -147,7 +148,7 @@ window.addEventListener('DOMContentLoaded', () => {
 /* ================== Rendering ================== */
 
 function renderVoices() {
-  dom.voiceGrid.innerHTML = '';
+  dom.voiceGrid.replaceChildren();
   for (const v of VOICES) {
     const chip = document.createElement('div');
     chip.className = 'voice-chip' + (v.id === state.voiceId ? ' is-active' : '');
@@ -161,23 +162,33 @@ function renderVoices() {
     const previewAria = t('voice_preview_aria', { name: v.label });
     const desc = VOICE_DESC[v.id][getLocale()] || VOICE_DESC[v.id]['en'];
 
-    chip.innerHTML = `
-      <div class="voice-info">
-        <div class="voice-name-row">
-          <span class="voice-name">${v.label}</span>
-          <span class="voice-meta">${genderLabel}</span>
-        </div>
-        <span class="voice-subtext">${desc}</span>
-      </div>
-      <span class="voice-preview" data-action="preview" title="${previewTitle}" aria-label="${previewAria}" role="button" tabindex="0">
-        <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-          <polygon points="6 3 20 12 6 21 6 3"></polygon>
-        </svg>
-      </span>
-    `;
+    const info = el('div', 'voice-info');
+    const nameRow = el('div', 'voice-name-row');
+    nameRow.append(el('span', 'voice-name', v.label), el('span', 'voice-meta', genderLabel));
+    info.append(nameRow, el('span', 'voice-subtext', desc));
+
+    const preview = el('span', 'voice-preview');
+    preview.dataset.action = 'preview';
+    preview.title = previewTitle;
+    preview.setAttribute('aria-label', previewAria);
+    preview.setAttribute('role', 'button');
+    preview.setAttribute('tabindex', '0');
+    const icon = document.createElementNS(SVG_NS, 'svg');
+    icon.setAttribute('width', '10');
+    icon.setAttribute('height', '10');
+    icon.setAttribute('viewBox', '0 0 24 24');
+    icon.setAttribute('fill', 'currentColor');
+    icon.setAttribute('aria-hidden', 'true');
+    const triangle = document.createElementNS(SVG_NS, 'polygon');
+    triangle.setAttribute('points', '6 3 20 12 6 21 6 3');
+    icon.appendChild(triangle);
+    preview.appendChild(icon);
+
+    chip.append(info, preview);
 
     // Handle space/enter key selection for a11y
     chip.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === ' ' || e.key === 'Enter') {
         e.preventDefault();
         setActiveVoice(v.id);
@@ -190,7 +201,7 @@ function renderVoices() {
 
 function renderPresets() {
   const presets = LANGS[state.lang].presets;
-  dom.presets.innerHTML = '';
+  dom.presets.replaceChildren();
   presets.forEach((text, i) => {
     const chip = document.createElement('button');
     chip.type = 'button';
@@ -280,6 +291,7 @@ function wireEvents() {
 
   dom.text.addEventListener('input', updateCharCount);
   dom.text.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
       if (!dom.generateBtn.disabled) generateSpeech();
@@ -597,14 +609,44 @@ function setBackendBadge(provider) {
   dom.backendBadge.classList.add('is-ready');
 }
 
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function alertIcon() {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  for (const [k, v] of Object.entries({
+    width: '14', height: '14', viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+    'stroke-width': '2.5', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true'
+  })) svg.setAttribute(k, v);
+  const circle = document.createElementNS(SVG_NS, 'circle');
+  circle.setAttribute('cx', '12');
+  circle.setAttribute('cy', '12');
+  circle.setAttribute('r', '10');
+  svg.appendChild(circle);
+  for (const [x1, y1, x2, y2] of [['12', '8', '12', '12'], ['12', '16', '12.01', '16']]) {
+    const line = document.createElementNS(SVG_NS, 'line');
+    line.setAttribute('x1', x1);
+    line.setAttribute('y1', y1);
+    line.setAttribute('x2', x2);
+    line.setAttribute('y2', y2);
+    svg.appendChild(line);
+  }
+  return svg;
+}
+
 function showError(msg) {
-  dom.errorMsg.innerHTML = msg ? `
-    <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-    <span>${msg}</span>
-  ` : '';
+  if (!msg) {
+    hideError();
+    return;
+  }
+  dom.errorMsg.replaceChildren(alertIcon(), el('span', null, msg));
 }
 function hideError() {
-  dom.errorMsg.innerHTML = '';
+  dom.errorMsg.replaceChildren();
 }
 
 function clampInt(raw, min, max, fallback) {
