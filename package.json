@@ -11,6 +11,7 @@
     "bin/",
     "cli/",
     "app/helper.js",
+    "app/domain/",
     "scripts/download-assets.mjs",
     "README.md"
   ],
@@ -23,6 +24,7 @@
     "dev": "vite",
     "build": "vite build",
     "start": "vite preview --port 3000 --host",
+    "test": "node --test test/*.test.mjs",
     "tts": "node bin/supertonic.mjs"
   },
   "dependencies": {

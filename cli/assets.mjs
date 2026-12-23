@@ -9,21 +9,14 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
 import os from 'node:os';
+import { VOICES } from '../app/domain/voices.js';
 
 const HF_REPO = 'Supertone/supertonic-3';
 const HF_BRANCH = 'main';
 const BASE_URL = `https://huggingface.co/${HF_REPO}/resolve/${HF_BRANCH}`;
 
-export const VOICE_IDS = ['F1', 'F2', 'F3', 'M1', 'M2', 'M3'];
-
-export const VOICE_CATALOG = [
-  { id: 'F1', label: 'Mina',  gender: 'female' },
-  { id: 'F2', label: 'Sora',  gender: 'female' },
-  { id: 'F3', label: 'Yuna',  gender: 'female' },
-  { id: 'M1', label: 'Aiden', gender: 'male'   },
-  { id: 'M2', label: 'Hiro',  gender: 'male'   },
-  { id: 'M3', label: 'Leo',   gender: 'male'   }
-];
+export const VOICE_CATALOG = VOICES;
+export const VOICE_IDS = VOICES.map((voice) => voice.id);
 
 export const ASSET_FILES = [
   'onnx/tts.json',
