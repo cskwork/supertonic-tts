@@ -1,661 +1,615 @@
-import * as ort from 'onnxruntime-web';
-import { configureOrt, loadTextToSpeech, loadVoiceStyle, writeWavFile } from './helper.js';
-import mammoth from 'mammoth/mammoth.browser.js';
-import { t, applyDom, setLocale, getLocale } from './i18n.js';
+// Composition root of the web app: owns the page state and connects the
+// editor, voice picker, speech engine and saved clips.
 
-configureOrt(ort);
+import { SPEED, STEPS, clampNumber } from './domain/draft.js';
+import { AVAILABLE_LANGS, suggestLang } from './domain/languages.js';
+import { MODEL_FILES, totalBytes } from './domain/model-files.js';
+import { describeAction, synthesisFraction } from './domain/progress.js';
+import { formatMegabytes } from './domain/clips.js';
+import { chunkLimit, chunkText, isSpeakable } from './domain/text.js';
+import { createEngine } from './engine/client.js';
+import { applyDom, getLocale, languageName, setLocale, t } from './i18n.js';
+import { createClipsDb } from './storage/clips-db.js';
+import { loadDraft, saveDraft } from './storage/draft-store.js';
+import { readTextFile } from './storage/read-text-file.js';
+import { createClipList } from './ui/clip-list.js';
+import { $, el } from './ui/dom.js';
+import { SAMPLES, sampleIndex } from './ui/samples.js';
+import { createVoicePicker } from './ui/voice-picker.js';
 
-/* ================== Config ================== */
+const PREVIEW_SETTINGS = { steps: 6, speed: 1.05, silence: 0.2 };
+const CHUNK_PAUSE_SEC = 0.3;
+const TOAST_MS = 8000;
+const MAIN_LANGS = Object.keys(SAMPLES);
 
-// In dev, models are served from local ./assets via the Vite middleware.
-// In production builds (Vercel, GitHub Pages, etc.) we fetch directly from
-// the Hugging Face CDN so the 380 MB of model assets aren't shipped with
-// the deploy. Both static hosts cap files at 100 MB; the vector_estimator
-// model alone is 244 MB.
-const SVG_NS = 'http://www.w3.org/2000/svg';
-const HF_CDN_BASE ='https://huggingface.co/Supertone/supertonic-3/resolve/main';
-const ASSETS_BASE = import.meta.env.PROD ? HF_CDN_BASE : 'assets';
-const ONNX_BASE = `${ASSETS_BASE}/onnx`;
+const engine = createEngine({ onReset: () => refreshModelStatus().then(renderDock) });
+const clipsDb = createClipsDb();
 
-// Voice catalog. Names are language-neutral (read naturally in Korean,
-// English, and Japanese). The underlying Supertonic model is multilingual,
-// so every voice works for every language.
-const VOICES = [
-  { id: 'F1', label: 'Mina',  gender: 'female', style: `${ASSETS_BASE}/voice_styles/F1.json` },
-  { id: 'F2', label: 'Sora',  gender: 'female', style: `${ASSETS_BASE}/voice_styles/F2.json` },
-  { id: 'F3', label: 'Yuna',  gender: 'female', style: `${ASSETS_BASE}/voice_styles/F3.json` },
-  { id: 'M1', label: 'Aiden', gender: 'male',   style: `${ASSETS_BASE}/voice_styles/M1.json` },
-  { id: 'M2', label: 'Hiro',  gender: 'male',   style: `${ASSETS_BASE}/voice_styles/M2.json` },
-  { id: 'M3', label: 'Leo',   gender: 'male',   style: `${ASSETS_BASE}/voice_styles/M3.json` }
-];
-
-const LANGS = {
-  en: {
-    preview: "Hi. This is a quick voice sample, so you can hear me before you generate your full audio.",
-    presets: [
-      "Welcome to our product demo. Today, we will explore three key features that save you hours of work each week.",
-      "The early morning fog lifted slowly over the harbor, revealing fishing boats and the soft glow of sunrise on the water.",
-      "Thanks for tuning in. Don't forget to like, comment, and subscribe. We will see you in the next episode."
-    ]
-  },
-  ko: {
-    preview: "안녕하세요. 이 목소리가 마음에 드시는지 짧게 미리 들려드릴게요.",
-    presets: [
-      "오늘은 새로 출시된 기능 세 가지를 함께 살펴보겠습니다. 끝까지 시청해 주세요.",
-      "봄바람이 부는 오후, 공원 벤치에 앉아 따뜻한 햇살을 즐기는 것만큼 좋은 일은 없다.",
-      "오디오북을 만들고 싶으신가요? 텍스트를 붙여넣고 음성을 선택한 다음, 생성 버튼만 누르면 됩니다."
-    ]
-  },
-  ja: {
-    preview: "こんにちは。本番の音声を作る前に、私の声を短くお試しください。",
-    presets: [
-      "本日は新機能を三つご紹介します。最後までお付き合いください。",
-      "春の午後、公園のベンチで暖かい日差しを浴びる、そんな時間がいちばん好きです。",
-      "ナレーションを自動で作りたい方は、テキストを貼り付けて声を選び、再生ボタンを押すだけです。"
-    ]
-  }
-};
-
-const DEFAULT_VOICE_ID = 'F1';
-const DEFAULT_LANG = 'ko';
-
-const VOICE_DESC = {
-  F1: { ko: '맑고 깨끗한 여성 톤', en: 'Bright & clear female tone', ja: '明るく澄んだ女性の声' },
-  F2: { ko: '차분하고 따뜻한 여성 톤', en: 'Warm & gentle female tone', ja: '落ち着いて温かい女性の声' },
-  F3: { ko: '자연스럽고 친근한 여성 톤', en: 'Natural & friendly female tone', ja: '自然で親しみやすい女性の声' },
-  M1: { ko: '신뢰감 있고 부드러운 남성 톤', en: 'Soft & trustworthy male tone', ja: '優しく信頼感のある男性の声' },
-  M2: { ko: '지적이고 차분한 남성 톤', en: 'Calm & intellectual male tone', ja: '知的で落ち着いた男性の声' },
-  M3: { ko: '에너지 넘치는 남성 톤', en: 'Energetic & bold male tone', ja: 'エネルギッシュな男性の声' }
-};
-
-/* ================== State ================== */
+const draft = loadDraft();
+draft.text ??= SAMPLES[draft.lang]?.presets[0] ?? '';
 
 const state = {
-  lang: DEFAULT_LANG,       // TTS source language (the text language)
-  voiceId: DEFAULT_VOICE_ID,
-  tts: null,
-  cfgs: null,
-  styleByVoice: new Map(),
-  loadingStyleFor: null,
-  previewCache: new Map(),
-  previewAudio: new Audio(),
-  currentPreviewKey: null,
-  lastOutputUrl: null
+  model: { status: 'checking', savedBytes: 0, totalBytes: totalBytes(MODEL_FILES), backend: null, persisted: true },
+  job: null, // { phase, cancelling, fraction, startedAt, startFraction, controller, chunk, chunks, savedBytes }
+  error: null, // { key, params }
+  unsupported: [],
+  clips: [],
+  unsavedClips: new Set(), // ids of clips that exist only on this page
+  clipsReadable: true
 };
 
-/* ================== DOM ================== */
-
-const $ = (sel) => document.querySelector(sel);
-
 const dom = {
-  loader: $('#loader'),
-  loaderText: $('#loaderText'),
-  loaderPct: $('#loaderPct'),
-  loaderFill: $('#loaderFill'),
-  backendBadge: $('#backendBadge'),
-  langTabs: $('#langTabs'),
-  voiceGrid: $('#voiceGrid'),
-  presets: $('#presets'),
   text: $('#text'),
   textWrap: $('#textWrap'),
   charCount: $('#charCount'),
+  langNotice: $('#langNotice'),
+  langSelect: $('#langSelect'),
+  presets: $('#presets'),
   fileInput: $('#fileInput'),
-  fileName: $('#fileName'),
-  totalStep: $('#totalStep'),
+  steps: $('#totalStep'),
   speed: $('#speed'),
-  generateBtn: $('#generateBtn'),
+  stepsValue: $('#qualityVal'),
+  speedValue: $('#speedVal'),
+  dock: $('#dock'),
+  status: $('#dockStatus'),
+  detail: $('#dockDetail'),
+  bar: $('#dockBar'),
+  error: $('#errorMsg'),
+  generate: $('#generateBtn'),
   generateLabel: $('#generateLabel'),
-  errorMsg: $('#errorMsg'),
-  output: $('#output'),
-  audio: $('#audio'),
-  statAudio: $('#statAudio'),
-  statGen: $('#statGen'),
-  downloadBtn: $('#downloadBtn'),
-  copyLinkBtn: $('#copyLinkBtn'),
-  transcript: $('#transcript'),
-  localeToggle: $('#localeToggle')
+  cancel: $('#cancelBtn'),
+  library: $('#output'),
+  emptyLibrary: $('#emptyLibrary'),
+  clearClips: $('#clearClips'),
+  modelStorage: $('#modelStorage'),
+  forgetModel: $('#forgetModel'),
+  clipStorage: $('#clipStorage'),
+  announcer: $('#announcer'),
+  toast: $('#toast')
 };
 
-/* ================== Init ================== */
-
-window.addEventListener('DOMContentLoaded', () => {
-  // Apply i18n to the static markup before anything else.
-  applyDom();
-  syncLocaleToggle(getLocale());
-
-  renderVoices();
-  renderPresets();
-  wireEvents();
-  dom.text.value = LANGS[state.lang].presets[0];
-  updateCharCount();
-  initialiseModels();
-
-  // Set initial slider label values
-  const qVal = $('#qualityVal');
-  const sVal = $('#speedVal');
-  if (qVal && dom.totalStep) qVal.textContent = dom.totalStep.value;
-  if (sVal && dom.speed) sVal.textContent = parseFloat(dom.speed.value).toFixed(2) + 'x';
-
-  // Re-run dynamic renders when UI locale changes.
-  window.addEventListener('locale-changed', (e) => {
-    syncLocaleToggle(e.detail);
-    renderVoices();
-    renderPresets();
-    updateCharCount();
-  });
+const clipList = createClipList($('#clips'), {
+  onReuse: reuseClip,
+  onRemove: (clip) => removeClips([clip]),
+  onPlay: stopPreview
+});
+const voicePicker = createVoicePicker($('#voiceGrid'), {
+  onSelect: (voiceId) => {
+    draft.voiceId = voiceId;
+    persistDraft();
+    voicePicker.update({ voiceId });
+  },
+  onPreview: togglePreview
 });
 
 /* ================== Rendering ================== */
 
-function renderVoices() {
-  dom.voiceGrid.replaceChildren();
-  for (const v of VOICES) {
-    const chip = document.createElement('div');
-    chip.className = 'voice-chip' + (v.id === state.voiceId ? ' is-active' : '');
-    chip.dataset.voiceId = v.id;
-    chip.setAttribute('tabindex', '0');
-    chip.setAttribute('role', 'radio');
-    chip.setAttribute('aria-checked', String(v.id === state.voiceId));
-
-    const genderLabel = t(v.gender === 'male' ? 'gender_male' : 'gender_female');
-    const previewTitle = t('voice_preview_title', { name: v.label });
-    const previewAria = t('voice_preview_aria', { name: v.label });
-    const desc = VOICE_DESC[v.id][getLocale()] || VOICE_DESC[v.id]['en'];
-
-    const info = el('div', 'voice-info');
-    const nameRow = el('div', 'voice-name-row');
-    nameRow.append(el('span', 'voice-name', v.label), el('span', 'voice-meta', genderLabel));
-    info.append(nameRow, el('span', 'voice-subtext', desc));
-
-    const preview = el('span', 'voice-preview');
-    preview.dataset.action = 'preview';
-    preview.title = previewTitle;
-    preview.setAttribute('aria-label', previewAria);
-    preview.setAttribute('role', 'button');
-    preview.setAttribute('tabindex', '0');
-    const icon = document.createElementNS(SVG_NS, 'svg');
-    icon.setAttribute('width', '10');
-    icon.setAttribute('height', '10');
-    icon.setAttribute('viewBox', '0 0 24 24');
-    icon.setAttribute('fill', 'currentColor');
-    icon.setAttribute('aria-hidden', 'true');
-    const triangle = document.createElementNS(SVG_NS, 'polygon');
-    triangle.setAttribute('points', '6 3 20 12 6 21 6 3');
-    icon.appendChild(triangle);
-    preview.appendChild(icon);
-
-    chip.append(info, preview);
-
-    // Handle space/enter key selection for a11y
-    chip.addEventListener('keydown', (e) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === ' ' || e.key === 'Enter') {
-        e.preventDefault();
-        setActiveVoice(v.id);
-      }
-    });
-
-    dom.voiceGrid.appendChild(chip);
-  }
+function renderAll() {
+  applyDom();
+  document.querySelectorAll('.locale-opt').forEach((button) => {
+    button.setAttribute('aria-pressed', String(button.dataset.locale === getLocale()));
+  });
+  $('#shortcut').textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ ↵' : 'Ctrl ↵';
+  renderLanguages();
+  renderEditor();
+  renderSettings();
+  voicePicker.render();
+  renderDock();
+  renderLibrary();
 }
 
-function renderPresets() {
-  const presets = LANGS[state.lang].presets;
-  dom.presets.replaceChildren();
-  presets.forEach((text, i) => {
-    const chip = document.createElement('button');
-    chip.type = 'button';
-    chip.className = 'preset-chip';
-    chip.textContent = t('preset_label', { n: String(i + 1).padStart(2, '0') });
-    chip.title = text;
-    chip.addEventListener('click', () => {
-      dom.text.value = text;
-      updateCharCount();
-      dom.text.focus();
-    });
-    dom.presets.appendChild(chip);
+function renderLanguages() {
+  document.querySelectorAll('[data-lang]').forEach((button) => {
+    button.setAttribute('aria-pressed', String(button.dataset.lang === draft.lang));
   });
-}
-
-function updateCharCount() {
-  const text = dom.text.value;
-  const chars = text.length;
-  // For Korean/Japanese (no whitespace word breaks), word counts are noisy.
-  // Show only characters for those languages; words + chars for English.
-  if (state.lang === 'en') {
-    const words = text.trim() ? text.trim().split(/\s+/).length : 0;
-    dom.charCount.textContent = t('char_count_en', {
-      words: words.toLocaleString(),
-      chars: chars.toLocaleString()
-    });
-  } else {
-    dom.charCount.textContent = t('char_count_ko', { chars: chars.toLocaleString() });
-  }
-}
-
-function setActiveLang(lang) {
-  if (!LANGS[lang]) return;
-  state.lang = lang;
-  document.querySelectorAll('.lang-pill').forEach((tab) => {
-    const isActive = tab.dataset.lang === lang;
-    tab.classList.toggle('is-active', isActive);
-    tab.setAttribute('aria-selected', String(isActive));
-  });
-  renderPresets();
-  updateCharCount();
-}
-
-function setActiveVoice(voiceId) {
-  if (!VOICES.find((v) => v.id === voiceId)) return;
-  state.voiceId = voiceId;
-  document.querySelectorAll('.voice-chip').forEach((card) => {
-    const isActive = card.dataset.voiceId === voiceId;
-    card.classList.toggle('is-active', isActive);
-    card.setAttribute('aria-checked', String(isActive));
-  });
-  ensureStyleLoaded(voiceId).catch((err) => {
-    console.error(err);
-    showError(t('error_voice_load', { voice: voiceId, error: err.message }));
-  });
-}
-
-function syncLocaleToggle(loc) {
-  dom.localeToggle.querySelectorAll('.locale-opt').forEach((b) => {
-    const isActive = b.dataset.locale === loc;
-    b.classList.toggle('is-active', isActive);
-    b.setAttribute('aria-pressed', String(isActive));
-  });
-}
-
-/* ================== Events ================== */
-
-function wireEvents() {
-  dom.langTabs.addEventListener('click', (e) => {
-    const tab = e.target.closest('.lang-pill');
-    if (!tab) return;
-    setActiveLang(tab.dataset.lang);
-  });
-
-  dom.voiceGrid.addEventListener('click', async (e) => {
-    const preview = e.target.closest('[data-action="preview"]');
-    const chip = e.target.closest('.voice-chip');
-    if (!chip) return;
-    const voiceId = chip.dataset.voiceId;
-    if (preview) {
-      e.stopPropagation();
-      await playPreview(voiceId);
-      return;
-    }
-    setActiveVoice(voiceId);
-  });
-
-  dom.text.addEventListener('input', updateCharCount);
-  dom.text.addEventListener('keydown', (e) => {
-    if (e.isComposing || e.keyCode === 229) return;
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-      e.preventDefault();
-      if (!dom.generateBtn.disabled) generateSpeech();
-    }
-  });
-
-  // Range Sliders Event Listeners
-  const qualityVal = $('#qualityVal');
-  const speedVal = $('#speedVal');
-  if (qualityVal && dom.totalStep) {
-    dom.totalStep.addEventListener('input', (e) => {
-      qualityVal.textContent = e.target.value;
-    });
-  }
-  if (speedVal && dom.speed) {
-    dom.speed.addEventListener('input', (e) => {
-      speedVal.textContent = parseFloat(e.target.value).toFixed(2) + 'x';
-    });
-  }
-
-  // Drag-drop file
-  ['dragenter', 'dragover'].forEach((evt) =>
-    dom.textWrap.addEventListener(evt, (e) => {
-      if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
-      e.preventDefault();
-      dom.textWrap.classList.add('is-dragover');
-    })
+  const others = AVAILABLE_LANGS
+    .filter((lang) => !MAIN_LANGS.includes(lang))
+    .map((lang) => ({ lang, name: languageName(lang) }))
+    .sort((a, b) => (a.lang === 'na') - (b.lang === 'na') || a.name.localeCompare(b.name, getLocale()));
+  dom.langSelect.replaceChildren(
+    el('option', { value: '' }, t('language_more')),
+    ...others.map(({ lang, name }) => el('option', { value: lang }, name))
   );
-  ['dragleave', 'dragend', 'drop'].forEach((evt) =>
-    dom.textWrap.addEventListener(evt, () => dom.textWrap.classList.remove('is-dragover'))
-  );
-  dom.textWrap.addEventListener('drop', async (e) => {
-    e.preventDefault();
-    const file = e.dataTransfer?.files?.[0];
-    if (file) await ingestFile(file);
-  });
-
-  dom.fileInput.addEventListener('change', async (e) => {
-    const file = e.target.files?.[0];
-    if (file) await ingestFile(file);
-    e.target.value = '';
-  });
-
-  dom.generateBtn.addEventListener('click', generateSpeech);
-
-  dom.downloadBtn.addEventListener('click', () => {
-    if (!state.lastOutputUrl) return;
-    const a = document.createElement('a');
-    a.href = state.lastOutputUrl;
-    a.download = `supertonic-${state.lang}-${state.voiceId}.wav`;
-    a.click();
-  });
-
-  dom.copyLinkBtn.addEventListener('click', () => {
-    if (!state.lastOutputUrl) return;
-    window.open(state.lastOutputUrl, '_blank', 'noopener');
-  });
-
-  // Locale toggle (KO ⇄ EN)
-  dom.localeToggle.addEventListener('click', (e) => {
-    const btn = e.target.closest('.locale-opt');
-    if (!btn) return;
-    setLocale(btn.dataset.locale);
-  });
-
-  state.previewAudio.addEventListener('ended', clearPreviewIndicators);
-  state.previewAudio.addEventListener('pause', clearPreviewIndicators);
+  const isOther = !MAIN_LANGS.includes(draft.lang);
+  dom.langSelect.value = isOther ? draft.lang : '';
+  dom.langSelect.classList.toggle('is-active', isOther);
 }
 
-/* ================== File ingest ================== */
+function renderEditor() {
+  const { text, lang } = draft;
+  dom.text.lang = lang === 'na' ? '' : lang;
 
-async function ingestFile(file) {
-  hideError();
-  dom.fileName.textContent = file.name;
-  dom.fileName.classList.remove('hidden');
-  try {
-    const text = await extractTextFromFile(file);
-    if (!text.trim()) throw new Error(t('error_file_empty'));
-    dom.text.value = text.trim();
-    updateCharCount();
-  } catch (err) {
-    showError(err.message);
-    dom.fileName.textContent = '';
-    dom.fileName.classList.add('hidden');
-  }
-}
+  // Words mean little in languages written without spaces between them.
+  const words = text.trim() ? text.trim().split(/\s+/).length : 0;
+  dom.charCount.textContent = lang === 'ko' || lang === 'ja'
+    ? t('char_count_ko', { chars: text.length.toLocaleString() })
+    : t('char_count_en', { words: words.toLocaleString(), chars: text.length.toLocaleString() });
 
+  dom.presets.replaceChildren(...(SAMPLES[lang]?.presets ?? []).map((preset, i) => el('button', {
+    class: 'chip', type: 'button', title: preset, onclick: () => replaceText(preset)
+  }, t('preset_label', { n: i + 1 }))));
 
-async function extractTextFromFile(file) {
-  const lower = file.name.toLowerCase();
-  if (lower.endsWith('.txt') || file.type === 'text/plain') {
-    return await file.text();
-  }
-  if (lower.endsWith('.docx')) {
-    const arrayBuffer = await file.arrayBuffer();
-    const result = await mammoth.extractRawText({ arrayBuffer });
-    return result.value || '';
-  }
-  throw new Error(t('error_file_unsupported'));
-}
-
-/* ================== Model loading ================== */
-
-async function initialiseModels() {
-  try {
-    setLoader(t('loader_initial'), 0);
-
-    let backendUsed = 'wasm';
-    const loadOpts = (provider) => ({
-      executionProviders: [provider],
-      graphOptimizationLevel: 'all'
-    });
-
-    const onProgress = (modelName, current, total) => {
-      const pct = Math.round((current / total) * 80);
-      setLoader(t('loader_model_progress', { model: modelName.toLowerCase() }), pct);
-    };
-
-    try {
-      const result = await loadTextToSpeech(ONNX_BASE, loadOpts('webgpu'), onProgress);
-      state.tts = result.textToSpeech;
-      state.cfgs = result.cfgs;
-      backendUsed = 'webgpu';
-    } catch (webgpuErr) {
-      console.log('WebGPU unavailable, falling back to WASM.', webgpuErr);
-      const result = await loadTextToSpeech(ONNX_BASE, loadOpts('wasm'), onProgress);
-      state.tts = result.textToSpeech;
-      state.cfgs = result.cfgs;
-    }
-
-    setBackendBadge(backendUsed);
-
-    setLoader(t('loader_voice'), 92);
-    await ensureStyleLoaded(state.voiceId);
-
-    setLoader(t('loader_ready'), 100);
-    setTimeout(() => dom.loader.classList.add('is-done'), 350);
-    dom.generateBtn.disabled = false;
-  } catch (err) {
-    console.error(err);
-    setLoader(t('loader_error', { error: err.message }), 0);
-    dom.loader.style.color = 'var(--danger)';
-  }
-}
-
-async function ensureStyleLoaded(voiceId) {
-  if (state.styleByVoice.has(voiceId)) return state.styleByVoice.get(voiceId);
-  if (state.loadingStyleFor === voiceId) {
-    return await new Promise((resolve, reject) => {
-      const timer = setInterval(() => {
-        if (state.styleByVoice.has(voiceId)) {
-          clearInterval(timer);
-          resolve(state.styleByVoice.get(voiceId));
-        }
-      }, 50);
-      setTimeout(() => { clearInterval(timer); reject(new Error('Voice load timed out.')); }, 30000);
-    });
-  }
-  state.loadingStyleFor = voiceId;
-  const voice = VOICES.find((v) => v.id === voiceId);
-  if (!voice) throw new Error(`Unknown voice: ${voiceId}`);
-  const style = await loadVoiceStyle([voice.style], false);
-  state.styleByVoice.set(voiceId, style);
-  state.loadingStyleFor = null;
-  return style;
-}
-
-/* ================== Preview ================== */
-
-async function playPreview(voiceId) {
-  const key = `${voiceId}::${state.lang}`;
-  if (state.currentPreviewKey === key && !state.previewAudio.paused) {
-    state.previewAudio.pause();
-    state.previewAudio.currentTime = 0;
-    clearPreviewIndicators();
-    return;
-  }
-  if (!state.tts) {
-    showError(t('error_model_loading'));
-    return;
-  }
-  hideError();
-  const btn = previewButtonFor(voiceId);
-
-  try {
-    if (state.previewCache.has(key)) {
-      playPreviewUrl(state.previewCache.get(key), voiceId, key);
-      return;
-    }
-    if (btn) btn.classList.add('is-loading');
-    const style = await ensureStyleLoaded(voiceId);
-    const { wav, duration } = await state.tts.call(
-      LANGS[state.lang].preview,
-      state.lang,
-      style,
-      6,
-      1.05,
-      0.2
+  const suggested = suggestLang(text, lang);
+  dom.langNotice.hidden = !suggested;
+  if (suggested) {
+    dom.langNotice.replaceChildren(
+      el('span', {}, t('lang_mismatch', { found: languageName(suggested), chosen: languageName(lang) })),
+      el('button', { class: 'text-btn', type: 'button', onclick: () => setLang(suggested) },
+        t('lang_switch', { found: languageName(suggested) }))
     );
-    const wavLen = Math.floor(state.tts.sampleRate * duration[0]);
-    const wavOut = wav.slice(0, wavLen);
-    const buf = writeWavFile(wavOut, state.tts.sampleRate);
-    const url = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
-    state.previewCache.set(key, url);
-    playPreviewUrl(url, voiceId, key);
-  } catch (err) {
-    console.error(err);
-    showError(t('error_preview', { error: err.message }));
-  } finally {
-    if (btn) btn.classList.remove('is-loading');
   }
 }
 
-function playPreviewUrl(url, voiceId, key) {
-  clearPreviewIndicators();
-  state.previewAudio.src = url;
-  state.currentPreviewKey = key;
-  const btn = previewButtonFor(voiceId);
-  if (btn) btn.classList.add('is-playing');
-  state.previewAudio.play().catch((err) => {
-    console.error(err);
-    clearPreviewIndicators();
+function renderSettings() {
+  dom.steps.value = draft.steps;
+  dom.speed.value = draft.speed;
+  dom.stepsValue.textContent = draft.steps;
+  dom.speedValue.textContent = `${draft.speed.toFixed(2)}x`;
+}
+
+function renderDock() {
+  const { model, job, error } = state;
+  const action = describeAction(model, job, performance.now());
+  const params = {
+    saved: formatMegabytes(job?.savedBytes ?? model.savedBytes),
+    total: formatMegabytes(model.totalBytes),
+    chunk: (job?.chunk ?? 0) + 1,
+    chunks: job?.chunks ?? 1,
+    backend: model.backend === 'webgpu' ? 'WebGPU' : 'WebAssembly'
+  };
+  const ready = action.kind === 'ready' && !model.backend ? 'saved' : action.kind;
+  dom.dock.dataset.kind = action.kind;
+  dom.status.textContent = t(job?.cancelling ? 'dock_cancelling' : `dock_${ready}`, params);
+
+  const details = [];
+  if (action.secondsLeft != null && !job?.cancelling) details.push(timeLeft(action.secondsLeft));
+  if (!action.busy && !model.persisted) details.push(t('model_not_persisted'));
+  if (!action.busy && state.unsupported.length > 0) {
+    details.push(t('unsupported_characters', { chars: state.unsupported.slice(0, 12).join(' ') }));
+  }
+  dom.detail.textContent = details.join(' ');
+
+  dom.bar.hidden = action.fraction == null && action.kind !== 'prepare';
+  if (action.fraction == null) dom.bar.removeAttribute('value');
+  else dom.bar.value = action.fraction;
+
+  dom.error.hidden = !error;
+  dom.error.textContent = error ? t(error.key, error.params) : '';
+
+  dom.generate.hidden = action.busy;
+  dom.generate.disabled = action.kind === 'checking';
+  dom.generateLabel.textContent = t({ absent: 'btn_download_speak', resume: 'btn_resume_speak' }[action.kind] ?? 'btn_speak');
+  dom.cancel.hidden = !action.busy;
+  // Not `disabled`, which would drop keyboard focus.
+  dom.cancel.setAttribute('aria-disabled', String(Boolean(job?.cancelling)));
+  voicePicker.update({ disabled: action.busy });
+
+  dom.modelStorage.textContent = model.savedBytes > 0
+    ? t('storage_model', { size: formatMegabytes(model.savedBytes) })
+    : t('storage_model_none');
+  dom.forgetModel.hidden = model.savedBytes === 0;
+  dom.forgetModel.disabled = action.busy;
+}
+
+function renderLibrary() {
+  clipList.render(state.clips);
+  dom.emptyLibrary.hidden = state.clips.length > 0;
+  dom.clearClips.hidden = state.clips.length < 2;
+  const bytes = state.clips.reduce((sum, clip) => sum + clip.wav.size, 0);
+  dom.clipStorage.textContent = t(state.clipsReadable && state.unsavedClips.size === 0 ? 'storage_clips' : 'storage_clips_unsaved', {
+    count: state.clips.length, size: formatMegabytes(bytes)
   });
 }
 
-function previewButtonFor(voiceId) {
-  const chip = dom.voiceGrid.querySelector(`.voice-chip[data-voice-id="${voiceId}"]`);
-  return chip ? chip.querySelector('[data-action="preview"]') : null;
+function timeLeft(seconds) {
+  return seconds < 60
+    ? t('time_left_seconds', { n: seconds })
+    : t('time_left_minutes', { n: Math.ceil(seconds / 60) });
 }
 
-function clearPreviewIndicators() {
-  document
-    .querySelectorAll('.voice-preview.is-playing, .voice-preview.is-loading')
-    .forEach((b) => b.classList.remove('is-playing', 'is-loading'));
-  state.currentPreviewKey = null;
+/* ================== Editor ================== */
+
+let draftTimer = 0;
+function persistDraft() {
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => saveDraft(draft), 300);
 }
 
-/* ================== Main synthesis ================== */
+/** Swap the whole text. The visitor's own writing can always be brought back. */
+function replaceText(text) {
+  const wasOwnText = draft.text.trim() && !MAIN_LANGS.some((lang) => sampleIndex(draft.text, lang) >= 0);
+  // The language belongs to the text, so an undo brings back both.
+  replaceDraft({ text, lang: draft.lang }, wasOwnText && draft.text !== text);
+}
+
+/** Change several draft fields at once. Undo restores exactly those fields. */
+function replaceDraft(next, offerUndo) {
+  const previous = Object.fromEntries(Object.keys(next).map((key) => [key, draft[key]]));
+  applyDraft(next);
+  dom.text.focus();
+  if (!offerUndo) return;
+  showToast(t('text_replaced'), () => {
+    const current = { text: draft.text, lang: draft.lang };
+    applyDraft(previous);
+    // Anything typed since the swap must not vanish with it.
+    if (current.text !== next.text) showToast(t('text_replaced'), () => applyDraft(current));
+  });
+}
+
+function applyDraft(next) {
+  Object.assign(draft, next);
+  setText(draft.text);
+  renderLanguages();
+  renderSettings();
+  voicePicker.update({ voiceId: draft.voiceId });
+}
+
+function setText(text) {
+  draft.text = text;
+  if (dom.text.value !== text) dom.text.value = text;
+  persistDraft();
+  renderEditor();
+}
+
+function setLang(lang) {
+  const sample = sampleIndex(draft.text, draft.lang);
+  draft.lang = lang;
+  // An untouched sample follows the language, so Korean text is never read as English.
+  if (sample >= 0 && SAMPLES[lang]) setText(SAMPLES[lang].presets[sample]);
+  stopPreview();
+  persistDraft();
+  renderLanguages();
+  renderEditor();
+}
+
+async function openFile(file) {
+  setError(null);
+  try {
+    replaceText(await readTextFile(file, draft.lang));
+  } catch (error) {
+    console.error(error);
+    setError({ key: `error_file_${error.code}` });
+  }
+}
+
+function reuseClip(clip) {
+  const { text, lang, voiceId, steps, speed } = clip;
+  const next = { text, lang, voiceId, steps, speed };
+  replaceDraft(next, Object.keys(next).some((key) => draft[key] !== next[key]));
+  dom.text.scrollIntoView({ block: 'center' });
+}
+
+/* ================== Speech ================== */
+
+function setError(error) {
+  state.error = error;
+  renderDock();
+}
+
+function errorFor(error, fallbackKey) {
+  if (error.code === 'network') return { key: navigator.onLine ? 'error_network' : 'error_offline' };
+  if (error.code === 'http') return { key: 'error_model_server', params: { error: error.message } };
+  if (error.code === 'gpu-lost') return { key: 'error_gpu_lost' };
+  return { key: fallbackKey, params: { error: error.message } };
+}
+
+function updateJob(controller, detail) {
+  const previous = state.job;
+  if (previous?.controller !== controller) return;
+  const isNewPhase = previous.phase !== detail.phase;
+  const fraction = detail.phase === 'download' ? detail.savedBytes / detail.totalBytes
+    : detail.phase === 'generate' ? synthesisFraction(detail)
+      : null;
+  if (detail.phase === 'download') state.model.savedBytes = detail.savedBytes;
+  state.job = {
+    ...previous,
+    ...detail,
+    fraction,
+    ...(isNewPhase && { startedAt: performance.now(), startFraction: fraction ?? 0 })
+  };
+  renderDock();
+  // The numbers change many times a second, so only the phase is read out.
+  if (isNewPhase) dom.announcer.textContent = t(`phase_${detail.phase}`);
+}
+
+function cancelJob() {
+  if (!state.job || state.job.cancelling) return;
+  state.job.cancelling = true;
+  state.job.controller.abort();
+  renderDock();
+  dom.announcer.textContent = t('dock_cancelling');
+}
+
+async function loadModel(options) {
+  const { backend, savedBytes, persisted } = await engine.load(options);
+  Object.assign(state.model, { status: 'ready', backend, savedBytes, persisted });
+}
 
 async function generateSpeech() {
-  hideError();
-  const text = dom.text.value.trim();
-  if (!text) {
-    showError(t('error_no_text'));
+  if (state.job || state.model.status === 'checking') return;
+  if (!isSpeakable(draft.text)) {
+    setError({ key: 'error_no_text' });
     dom.text.focus();
     return;
   }
-  if (!state.tts) {
-    showError(t('error_model_loading'));
-    return;
-  }
-  if (!state.previewAudio.paused) state.previewAudio.pause();
+  stopPreview();
+  clipList.pause();
+  state.error = null;
+  state.unsupported = [];
 
-  const totalStep = clampInt(dom.totalStep.value, 4, 16, 8);
-  const speed = clampFloat(dom.speed.value, 0.7, 1.8, 1.05);
+  const controller = new AbortController();
+  const options = { signal: controller.signal, onProgress: (detail) => updateJob(controller, detail) };
+  // Generating with a loaded model starts at once; otherwise show the load first.
+  const buttonHadFocus = document.activeElement === dom.generate;
+  state.job = { phase: 'prepare', controller, startedAt: performance.now() };
+  renderDock();
+  if (buttonHadFocus) dom.cancel.focus();
+  if (state.model.status === 'absent') navigator.storage?.persist?.().catch(() => {});
 
-  dom.generateBtn.disabled = true;
-  dom.generateBtn.classList.add('is-busy');
-  dom.generateLabel.textContent = t('btn_generating');
-
-  const start = performance.now();
   try {
-    const style = await ensureStyleLoaded(state.voiceId);
-    const { wav, duration } = await state.tts.call(
-      text,
-      state.lang,
-      style,
-      totalStep,
-      speed,
-      0.3,
-      (step, total) => {
-        dom.generateLabel.textContent = t('btn_generating_progress', { step, total });
-      }
-    );
-    const wavLen = Math.floor(state.tts.sampleRate * duration[0]);
-    const wavOut = wav.slice(0, wavLen);
-    const buf = writeWavFile(wavOut, state.tts.sampleRate);
-    const blob = new Blob([buf], { type: 'audio/wav' });
-
-    if (state.lastOutputUrl) URL.revokeObjectURL(state.lastOutputUrl);
-    state.lastOutputUrl = URL.createObjectURL(blob);
-
-    dom.audio.src = state.lastOutputUrl;
-    dom.transcript.textContent = text;
-    dom.statAudio.textContent = t('output_audio_stat', { seconds: duration[0].toFixed(2) });
-    dom.statGen.textContent = t('output_gen_stat', {
-      seconds: ((performance.now() - start) / 1000).toFixed(2)
+    await loadModel(options);
+    // The text may have changed during a long download: read what is there now.
+    const { lang, voiceId, steps, speed } = draft;
+    const text = draft.text.trim();
+    if (!isSpeakable(text)) {
+      state.error = { key: 'error_no_text' };
+      return;
+    }
+    const result = await engine.synthesize({ text, lang, voiceId, steps, speed, silence: CHUNK_PAUSE_SEC }, options);
+    state.unsupported = result.unsupported;
+    await addClip({
+      id: crypto.randomUUID(),
+      createdAt: Date.now(),
+      text, lang, voiceId, steps, speed,
+      durationSec: result.durationSec,
+      elapsedSec: result.elapsedSec,
+      peaks: result.peaks,
+      wav: new Blob([result.wav], { type: 'audio/wav' })
     });
-    dom.output.classList.remove('hidden');
-    dom.output.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    dom.audio.play().catch(() => {/* autoplay blocked is fine */});
-  } catch (err) {
-    console.error(err);
-    showError(t('error_generation', { error: err.message }));
+  } catch (error) {
+    if (error.code !== 'aborted') {
+      console.error(error);
+      state.error = errorFor(error, state.job.phase === 'generate' ? 'error_generation' : 'loader_error');
+    }
+    await refreshModelStatus();
   } finally {
-    dom.generateBtn.disabled = false;
-    dom.generateBtn.classList.remove('is-busy');
-    dom.generateLabel.textContent = t('btn_speak');
+    const cancelHadFocus = document.activeElement === dom.cancel;
+    state.job = null;
+    renderDock();
+    if (cancelHadFocus) dom.generate.focus();
   }
 }
 
-/* ================== Helpers ================== */
-
-function setLoader(text, percent) {
-  dom.loader.classList.remove('is-done');
-  dom.loaderText.textContent = text;
-  dom.loaderPct.textContent = `${Math.round(percent)}%`;
-  dom.loaderFill.style.width = `${Math.max(0, Math.min(100, percent))}%`;
-}
-
-function setBackendBadge(provider) {
-  dom.backendBadge.textContent = provider === 'webgpu' ? 'webgpu' : 'wasm';
-  // Stop overriding via i18n once we have a real backend value.
-  delete dom.backendBadge.dataset.i18n;
-  dom.backendBadge.classList.add('is-ready');
-}
-
-function el(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text != null) node.textContent = text;
-  return node;
-}
-
-function alertIcon() {
-  const svg = document.createElementNS(SVG_NS, 'svg');
-  for (const [k, v] of Object.entries({
-    width: '14', height: '14', viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
-    'stroke-width': '2.5', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true'
-  })) svg.setAttribute(k, v);
-  const circle = document.createElementNS(SVG_NS, 'circle');
-  circle.setAttribute('cx', '12');
-  circle.setAttribute('cy', '12');
-  circle.setAttribute('r', '10');
-  svg.appendChild(circle);
-  for (const [x1, y1, x2, y2] of [['12', '8', '12', '12'], ['12', '16', '12.01', '16']]) {
-    const line = document.createElementNS(SVG_NS, 'line');
-    line.setAttribute('x1', x1);
-    line.setAttribute('y1', y1);
-    line.setAttribute('x2', x2);
-    line.setAttribute('y2', y2);
-    svg.appendChild(line);
+/** After a cancel or failure, show what is really saved and loaded. */
+async function refreshModelStatus() {
+  try {
+    const { complete, backend, savedBytes, persisted } = await engine.status();
+    Object.assign(state.model, { status: complete ? 'ready' : 'absent', backend, savedBytes, persisted });
+  } catch (error) {
+    console.error(error);
+    Object.assign(state.model, { status: 'absent', backend: null });
   }
-  return svg;
 }
 
-function showError(msg) {
-  if (!msg) {
-    hideError();
-    return;
+async function forgetModel() {
+  if (!confirm(t('model_forget_confirm', { size: formatMegabytes(state.model.savedBytes) }))) return;
+  stopPreview();
+  try {
+    const { savedBytes } = await engine.forget();
+    Object.assign(state.model, { status: 'absent', backend: null, savedBytes, persisted: true });
+    renderDock();
+    showToast(t('model_forgotten'));
+  } catch (error) {
+    console.error(error);
+    setError({ key: 'loader_error', params: { error: error.message } });
   }
-  dom.errorMsg.replaceChildren(alertIcon(), el('span', null, msg));
-}
-function hideError() {
-  dom.errorMsg.replaceChildren();
 }
 
-function clampInt(raw, min, max, fallback) {
-  const n = parseInt(raw, 10);
-  if (Number.isNaN(n)) return fallback;
-  return Math.max(min, Math.min(max, n));
+/* ================== Voice preview ================== */
+
+const previewAudio = new Audio();
+const previewUrls = new Map();
+let previewController = null;
+
+function stopPreview() {
+  previewController?.abort();
+  previewController = null;
+  previewAudio.pause();
+  voicePicker.update({ preview: null });
 }
-function clampFloat(raw, min, max, fallback) {
-  const n = parseFloat(raw);
-  if (Number.isNaN(n)) return fallback;
-  return Math.max(min, Math.min(max, n));
+
+function previewText() {
+  const sample = SAMPLES[draft.lang]?.preview;
+  if (sample) return sample;
+  // No ready-made sample in this language: read the start of the visitor's text.
+  return chunkText(draft.text, Math.min(100, chunkLimit(draft.lang)))[0] ?? '';
 }
+
+let previewingVoice = null;
+async function togglePreview(voiceId) {
+  const wasActive = previewController !== null && previewingVoice === voiceId;
+  stopPreview();
+  if (wasActive || state.job) return;
+
+  const { lang } = draft;
+  const text = previewText();
+  if (!isSpeakable(text)) return setError({ key: 'error_no_text' });
+  if (state.model.status !== 'ready') return setError({ key: 'error_preview_needs_model' });
+
+  setError(null);
+  clipList.pause();
+  const controller = new AbortController();
+  previewController = controller;
+  previewingVoice = voiceId;
+  voicePicker.update({ preview: { voiceId, phase: 'loading' } });
+  const key = JSON.stringify([voiceId, lang, text]);
+  try {
+    if (!previewUrls.has(key)) {
+      const options = { signal: controller.signal };
+      // Another tab may have deleted the saved model. A preview never downloads it.
+      await refreshModelStatus();
+      if (controller.signal.aborted) return;
+      if (state.model.status !== 'ready' && !state.model.backend) {
+        stopPreview();
+        setError({ key: 'error_preview_needs_model' });
+        return;
+      }
+      // Returns at once while the model is loaded, and rebuilds it after a failure.
+      await loadModel(options);
+      renderDock();
+      const { wav } = await engine.synthesize({ text, lang, voiceId, ...PREVIEW_SETTINGS }, options);
+      previewUrls.set(key, URL.createObjectURL(new Blob([wav], { type: 'audio/wav' })));
+    }
+    if (controller.signal.aborted) return;
+    previewAudio.src = previewUrls.get(key);
+    voicePicker.update({ preview: { voiceId, phase: 'playing' } });
+    await previewAudio.play();
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    stopPreview();
+    console.error(error);
+    await refreshModelStatus();
+    setError(errorFor(error, 'error_preview'));
+  }
+}
+
+/* ================== Saved clips ================== */
+
+async function addClip(clip) {
+  state.clips = [clip, ...state.clips];
+  await saveClips([clip]);
+  renderLibrary();
+  dom.announcer.textContent = t('phase_done');
+  clipList.play(clip);
+}
+
+async function removeClips(removed) {
+  const ids = removed.map((clip) => clip.id);
+  const hadFocus = dom.library.contains(document.activeElement);
+  state.clips = state.clips.filter((clip) => !ids.includes(clip.id));
+  renderLibrary();
+  // The button that was pressed is gone. Keep keyboard users in the library.
+  if (hadFocus) $('#outputTitle').focus({ preventScroll: true });
+  showToast(t('clips_removed', { count: removed.length }), async () => {
+    state.clips = [...state.clips, ...removed].sort((a, b) => b.createdAt - a.createdAt);
+    await saveClips(removed);
+    renderLibrary();
+  });
+  ids.forEach((id) => state.unsavedClips.delete(id));
+  await clipsDb.remove(ids).catch(console.error);
+}
+
+/** A clip that cannot be saved still plays and downloads; the page says so. */
+async function saveClips(clips) {
+  for (const { id } of clips) state.unsavedClips.add(id);
+  try {
+    await clipsDb.put(clips);
+    for (const { id } of clips) state.unsavedClips.delete(id);
+  } catch (error) {
+    console.error(error);
+  }
+}
+
+/* ================== Toast ================== */
+
+let toastTimer = 0;
+function showToast(message, onUndo) {
+  clearTimeout(toastTimer);
+  const hide = () => {
+    clearTimeout(toastTimer);
+    dom.toast.replaceChildren();
+  };
+  dom.toast.replaceChildren(el('span', {}, message), onUndo
+    ? el('button', { class: 'text-btn', type: 'button', onclick: () => { hide(); onUndo(); } }, t('undo'))
+    : null);
+  toastTimer = setTimeout(hide, TOAST_MS);
+}
+
+/* ================== Wiring ================== */
+
+function wireEvents() {
+  dom.text.addEventListener('input', () => setText(dom.text.value));
+  document.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.repeat) return;
+    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+      event.preventDefault();
+      generateSpeech();
+    } else if (event.key === 'Escape' && state.job) {
+      cancelJob();
+    }
+  });
+
+  document.querySelectorAll('[data-lang]').forEach((button) => {
+    button.addEventListener('click', () => setLang(button.dataset.lang));
+  });
+  dom.langSelect.addEventListener('change', () => dom.langSelect.value && setLang(dom.langSelect.value));
+  document.querySelectorAll('[data-tag]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const { selectionEnd } = dom.text;
+      dom.text.setRangeText(button.dataset.tag, selectionEnd, selectionEnd, 'end');
+      dom.text.focus();
+      setText(dom.text.value);
+    });
+  });
+
+  for (const [input, key, range] of [[dom.steps, 'steps', STEPS], [dom.speed, 'speed', SPEED]]) {
+    input.addEventListener('input', () => {
+      draft[key] = clampNumber(input.value, range);
+      persistDraft();
+      renderSettings();
+    });
+  }
+
+  dom.fileInput.addEventListener('change', async () => {
+    const [file] = dom.fileInput.files;
+    if (file) await openFile(file);
+    dom.fileInput.value = '';
+  });
+  const hasFiles = (event) => event.dataTransfer?.types.includes('Files');
+  for (const type of ['dragenter', 'dragover']) {
+    dom.textWrap.addEventListener(type, (event) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      dom.textWrap.classList.add('is-dragover');
+    });
+  }
+  for (const type of ['dragleave', 'drop']) {
+    dom.textWrap.addEventListener(type, () => dom.textWrap.classList.remove('is-dragover'));
+  }
+  dom.textWrap.addEventListener('drop', (event) => {
+    if (!hasFiles(event)) return; // dragged text keeps its normal behaviour
+    event.preventDefault();
+    openFile(event.dataTransfer.files[0]);
+  });
+
+  dom.generate.addEventListener('click', generateSpeech);
+  dom.cancel.addEventListener('click', cancelJob);
+  dom.clearClips.addEventListener('click', () => removeClips(state.clips));
+  dom.forgetModel.addEventListener('click', forgetModel);
+
+  document.querySelectorAll('.locale-opt').forEach((button) => {
+    button.addEventListener('click', () => setLocale(button.dataset.locale));
+  });
+  window.addEventListener('locale-changed', renderAll);
+  window.addEventListener('pagehide', () => saveDraft(draft));
+  previewAudio.addEventListener('ended', stopPreview);
+}
+
+async function restoreClips() {
+  try {
+    const saved = await clipsDb.all();
+    const known = new Set(state.clips.map((clip) => clip.id));
+    state.clips = [...state.clips, ...saved.filter((clip) => !known.has(clip.id))];
+  } catch (error) {
+    console.error(error);
+    state.clipsReadable = false;
+  }
+  renderLibrary();
+}
+
+dom.text.value = draft.text;
+voicePicker.update({ voiceId: draft.voiceId });
+wireEvents();
+renderAll();
+restoreClips();
+refreshModelStatus().then(renderDock);

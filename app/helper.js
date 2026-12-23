@@ -1,15 +1,13 @@
+import { chunkLimit, chunkText } from './domain/text.js';
+import { AVAILABLE_LANGS, isValidLang } from './domain/languages.js';
+
+export { AVAILABLE_LANGS, isValidLang };
+
 // ORT runtime is injected by the caller (web app passes onnxruntime-web,
 // CLI passes onnxruntime-node). Both runtimes share the Tensor / InferenceSession API.
 let ort;
 export function configureOrt(ortModule) {
     ort = ortModule;
-}
-
-// Available languages for multilingual TTS
-export const AVAILABLE_LANGS = ['en', 'ko', 'ja', 'ar', 'bg', 'cs', 'da', 'de', 'el', 'es', 'et', 'fi', 'fr', 'hi', 'hr', 'hu', 'id', 'it', 'lt', 'lv', 'nl', 'pl', 'pt', 'ro', 'ru', 'sk', 'sl', 'sv', 'tr', 'uk', 'vi', 'na'];
-
-export function isValidLang(lang) {
-    return AVAILABLE_LANGS.includes(lang);
 }
 
 /**
@@ -37,6 +35,16 @@ export class UnicodeProcessor {
         
         const textMask = this.getTextMask(textIdsLengths);
         return { textIds, textMask };
+    }
+
+    /** Distinct characters the model has no symbol for. */
+    unsupportedCharacters(text, lang) {
+        const found = new Set();
+        for (const char of this.preprocessText(text, lang)) {
+            const id = this.indexer[char.codePointAt(0)];
+            if (id === undefined || id < 0) found.add(char);
+        }
+        return [...found];
     }
 
     preprocessText(text, lang) {
@@ -219,7 +227,8 @@ export class TextToSpeech {
         // Denoising loop
         for (let step = 0; step < totalStep; step++) {
             if (progressCallback) {
-                progressCallback(step + 1, totalStep);
+                // Awaited so the caller can yield to its event loop, or throw to cancel.
+                await progressCallback(step + 1, totalStep);
             }
             
             const currentStepArray = new Float32Array(bsz).fill(step);
@@ -268,7 +277,7 @@ export class TextToSpeech {
             latent: finalXtTensor
         });
         
-        const wav = Array.from(vocoderOutputs.wav_tts.data);
+        const wav = vocoderOutputs.wav_tts.data;
         
         return { wav, duration };
     }
@@ -277,27 +286,27 @@ export class TextToSpeech {
         if (style.ttl.dims[0] !== 1) {
             throw new Error('Single speaker text to speech only supports single style');
         }
-        const maxLen = (lang === 'ko' || lang === 'ja') ? 120 : 300;
-        const textList = chunkText(text, maxLen);
-        const langList = new Array(textList.length).fill(lang);
-        let wavCat = [];
-        let durCat = 0;
-        
+        const textList = chunkText(text, chunkLimit(lang));
+        const silenceLen = Math.floor(silenceDuration * this.sampleRate);
+        const parts = [];
+        let length = 0;
+
         for (let i = 0; i < textList.length; i++) {
-            const { wav, duration } = await this._infer([textList[i]], [langList[i]], style, totalStep, speed, progressCallback);
-            
-            if (wavCat.length === 0) {
-                wavCat = wav;
-                durCat = duration[0];
-            } else {
-                const silenceLen = Math.floor(silenceDuration * this.sampleRate);
-                const silence = new Array(silenceLen).fill(0);
-                wavCat = [...wavCat, ...silence, ...wav];
-                durCat += duration[0] + silenceDuration;
-            }
+            const onStep = progressCallback
+                ? (step, total) => progressCallback(step, total, i, textList.length)
+                : null;
+            const { wav, duration } = await this._infer([textList[i]], [lang], style, totalStep, speed, onStep);
+            // The vocoder pads its output to whole latent frames. Trim each chunk
+            // to its own duration, or the padding adds up and cuts off the end.
+            const speech = wav.subarray(0, Math.floor(duration[0] * this.sampleRate));
+            if (i > 0) length += silenceLen;
+            parts.push({ offset: length, speech });
+            length += speech.length;
         }
-        
-        return { wav: wavCat, duration: [durCat] };
+
+        const wavCat = new Float32Array(length);
+        for (const { offset, speech } of parts) wavCat.set(speech, offset);
+        return { wav: wavCat, duration: [length / this.sampleRate] };
     }
 
     async batch(textList, langList, style, totalStep, speed = 1.05, progressCallback = null) {
@@ -359,162 +368,32 @@ export class TextToSpeech {
     }
 }
 
-/**
- * Load voice style from JSON files
- */
-export async function loadVoiceStyle(voiceStylePaths, verbose = false) {
-    const bsz = voiceStylePaths.length;
-    
-    // Read first file to get dimensions
-    const firstResponse = await fetch(voiceStylePaths[0]);
-    const firstStyle = await firstResponse.json();
-    
-    const ttlDims = firstStyle.style_ttl.dims;
-    const dpDims = firstStyle.style_dp.dims;
-    
-    const ttlDim1 = ttlDims[1];
-    const ttlDim2 = ttlDims[2];
-    const dpDim1 = dpDims[1];
-    const dpDim2 = dpDims[2];
-    
-    // Pre-allocate arrays with full batch size
-    const ttlSize = bsz * ttlDim1 * ttlDim2;
-    const dpSize = bsz * dpDim1 * dpDim2;
-    const ttlFlat = new Float32Array(ttlSize);
-    const dpFlat = new Float32Array(dpSize);
-    
-    // Fill in the data
-    for (let i = 0; i < bsz; i++) {
-        const response = await fetch(voiceStylePaths[i]);
-        const voiceStyle = await response.json();
-        
-        // Flatten TTL data
-        const ttlData = voiceStyle.style_ttl.data.flat(Infinity);
-        const ttlOffset = i * ttlDim1 * ttlDim2;
-        ttlFlat.set(ttlData, ttlOffset);
-        
-        // Flatten DP data
-        const dpData = voiceStyle.style_dp.data.flat(Infinity);
-        const dpOffset = i * dpDim1 * dpDim2;
-        dpFlat.set(dpData, dpOffset);
-    }
-    
-    const ttlShape = [bsz, ttlDim1, ttlDim2];
-    const dpShape = [bsz, dpDim1, dpDim2];
-    
-    const ttlTensor = new ort.Tensor('float32', ttlFlat, ttlShape);
-    const dpTensor = new ort.Tensor('float32', dpFlat, dpShape);
-    
-    if (verbose) {
-        console.log(`Loaded ${bsz} voice styles`);
-    }
-    
-    return new Style(ttlTensor, dpTensor);
+/** Build the style tensors of one voice from its parsed voice_styles/<id>.json. */
+export function createStyle(voiceStyle) {
+    const tensor = ({ data, dims }) =>
+        new ort.Tensor('float32', new Float32Array(data.flat(Infinity)), [1, dims[1], dims[2]]);
+    return new Style(tensor(voiceStyle.style_ttl), tensor(voiceStyle.style_dp));
 }
 
-/**
- * Load configuration from JSON
- */
-export async function loadCfgs(onnxDir) {
-    const response = await fetch(`${onnxDir}/tts.json`);
-    const cfgs = await response.json();
-    return cfgs;
-}
+const MODELS = [
+    ['Duration Predictor', 'duration_predictor.onnx'],
+    ['Text Encoder', 'text_encoder.onnx'],
+    ['Vector Estimator', 'vector_estimator.onnx'],
+    ['Vocoder', 'vocoder.onnx']
+];
 
 /**
- * Load text processor
+ * Assemble the engine. The caller decides where the bytes come from:
+ * `openSession(fileName)` returns an ORT inference session.
  */
-export async function loadTextProcessor(onnxDir) {
-    const response = await fetch(`${onnxDir}/unicode_indexer.json`);
-    const indexer = await response.json();
-    return new UnicodeProcessor(indexer);
-}
-
-/**
- * Load ONNX model
- */
-export async function loadOnnx(onnxPath, options) {
-    const session = await ort.InferenceSession.create(onnxPath, options);
-    return session;
-}
-
-/**
- * Load all TTS components
- */
-export async function loadTextToSpeech(onnxDir, sessionOptions = {}, progressCallback = null) {
-    console.log('Using WebAssembly/WebGPU for inference');
-    
-    const cfgs = await loadCfgs(onnxDir);
-    
-    const dpPath = `${onnxDir}/duration_predictor.onnx`;
-    const textEncPath = `${onnxDir}/text_encoder.onnx`;
-    const vectorEstPath = `${onnxDir}/vector_estimator.onnx`;
-    const vocoderPath = `${onnxDir}/vocoder.onnx`;
-    
-    const modelPaths = [
-        { name: 'Duration Predictor', path: dpPath },
-        { name: 'Text Encoder', path: textEncPath },
-        { name: 'Vector Estimator', path: vectorEstPath },
-        { name: 'Vocoder', path: vocoderPath }
-    ];
-    
+export async function createTextToSpeech({ cfgs, indexer, openSession, onLoad = null }) {
     const sessions = [];
-    for (let i = 0; i < modelPaths.length; i++) {
-        if (progressCallback) {
-            progressCallback(modelPaths[i].name, i + 1, modelPaths.length);
-        }
-        const session = await loadOnnx(modelPaths[i].path, sessionOptions);
-        sessions.push(session);
+    for (let i = 0; i < MODELS.length; i++) {
+        const [name, fileName] = MODELS[i];
+        if (onLoad) await onLoad(name, i + 1, MODELS.length);
+        sessions.push(await openSession(fileName));
     }
-    
-    const [dpOrt, textEncOrt, vectorEstOrt, vocoderOrt] = sessions;
-    
-    const textProcessor = await loadTextProcessor(onnxDir);
-    const textToSpeech = new TextToSpeech(cfgs, textProcessor, dpOrt, textEncOrt, vectorEstOrt, vocoderOrt);
-    
-    return { textToSpeech, cfgs };
-}
-
-/**
- * Chunk text into manageable segments
- */
-function chunkText(text, maxLen = 300) {
-    if (typeof text !== 'string') {
-        throw new Error(`chunkText expects a string, got ${typeof text}`);
-    }
-    
-    // Split by paragraph (two or more newlines)
-    const paragraphs = text.trim().split(/\n\s*\n+/).filter(p => p.trim());
-    
-    const chunks = [];
-    
-    for (let paragraph of paragraphs) {
-        paragraph = paragraph.trim();
-        if (!paragraph) continue;
-        
-        // Split by sentence boundaries (period, question mark, exclamation mark followed by space)
-        // But exclude common abbreviations like Mr., Mrs., Dr., etc. and single capital letters like F.
-        const sentences = paragraph.split(/(?<!Mr\.|Mrs\.|Ms\.|Dr\.|Prof\.|Sr\.|Jr\.|Ph\.D\.|etc\.|e\.g\.|i\.e\.|vs\.|Inc\.|Ltd\.|Co\.|Corp\.|St\.|Ave\.|Blvd\.)(?<!\b[A-Z]\.)(?<=[.!?])\s+/);
-        
-        let currentChunk = "";
-        
-        for (let sentence of sentences) {
-            if (currentChunk.length + sentence.length + 1 <= maxLen) {
-                currentChunk += (currentChunk ? " " : "") + sentence;
-            } else {
-                if (currentChunk) {
-                    chunks.push(currentChunk.trim());
-                }
-                currentChunk = sentence;
-            }
-        }
-        
-        if (currentChunk) {
-            chunks.push(currentChunk.trim());
-        }
-    }
-    
-    return chunks;
+    return new TextToSpeech(cfgs, new UnicodeProcessor(indexer), ...sessions);
 }
 
 /**

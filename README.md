@@ -3,9 +3,9 @@
 A text-to-speech project built on
 [Supertonic 3](https://github.com/supertone-inc/supertonic). Two ways to use it:
 
-- **Web app.** Three ready-made UI languages (English, Korean, Japanese), six
-  preset voices with one-tap preview, paste-or-upload input (`.txt` / `.docx`),
-  instant WAV download. Runs in your browser on WebGPU or WebAssembly.
+- **Web app.** 31 speech languages, six preset voices with one-tap preview,
+  paste-or-open input (`.txt` / `.docx`), and a list of everything you
+  generated with WAV download. Runs in your browser on WebGPU or WebAssembly.
 - **CLI.** `supertonic-tts "hello"` from any terminal on macOS, Windows, or
   Linux. Install globally with `npm`. Native ONNX runtime, no GPU required.
 
@@ -13,30 +13,29 @@ No accounts, no API keys, no cloud round-trips.
 
 ## Features
 
-- **3 UI languages**: English, Korean, Japanese
-- **32 TTS language tags** available in the underlying Supertonic text processor
-- **6 voice styles** with click-to-preview
-- **Paste or upload**: drop in `.txt` or `.docx`
-- **Sample text presets** per language
-- **One-tap "Speak"** with autoplay + transcript view
-- **WAV download** of any generated audio
-- **WebGPU acceleration** with automatic WASM fallback
+- **31 speech languages**, plus a tag for "not specified". Korean, English, and
+  Japanese have sample text; the interface itself is in Korean and English
+- **6 voice styles** with preview
+- **One model download** that starts only when you ask for it, shows real
+  progress and time left, can be cancelled, and continues where it stopped
+- **Long text**: split at natural pauses, with overall progress and cancel
+- **Your audio** stays in the browser across reloads: play, seek on the
+  waveform, save as WAV, edit again, delete with undo
+- **Expressions**: insert `<laugh>`, `<breath>`, or `<sigh>` at the cursor
+- **Paste or open** `.txt` (UTF-8, UTF-16, and legacy Korean or Japanese
+  encodings) and `.docx`
+- **WebGPU acceleration** with automatic WebAssembly fallback
 - **Fully local**: text never leaves the browser
 
 ## Supported TTS options
 
-The app has two language layers:
+Language tags: `en`, `ko`, `ja`, `ar`, `bg`, `cs`, `da`, `de`, `el`, `es`,
+`et`, `fi`, `fr`, `hi`, `hr`, `hu`, `id`, `it`, `lt`, `lv`, `nl`, `pl`, `pt`,
+`ro`, `ru`, `sk`, `sl`, `sv`, `tr`, `uk`, `vi`, and `na` (not specified). They
+are defined in `app/domain/languages.js` and work in the web app and the CLI.
 
-- **Current UI choices**: English (`en`), Korean (`ko`), Japanese (`ja`).
-  These are the languages with ready-made sample text, preview text, and UI
-  tabs in `app/main.js`.
-- **Underlying Supertonic language tags**: `en`, `ko`, `ja`, `ar`, `bg`, `cs`,
-  `da`, `de`, `el`, `es`, `et`, `fi`, `fr`, `hi`, `hr`, `hu`, `id`, `it`,
-  `lt`, `lv`, `nl`, `pl`, `pt`, `ro`, `ru`, `sk`, `sl`, `sv`, `tr`, `uk`,
-  `vi`, `na`. These are accepted by the text processor in `app/helper.js`.
-
-To expose another language in the UI, add an entry to `LANGS` in `app/main.js`
-with preview and preset text, then add or render the matching language tab.
+Korean, English, and Japanese also have sample text in `app/ui/samples.js`. In
+any other language the voice preview reads the start of your own text.
 
 ### Voice styles
 
@@ -51,9 +50,7 @@ You can pair any voice style with any supported TTS language tag.
 | `M2` | Hiro | Male | `voice_styles/M2.json` |
 | `M3` | Leo | Male | `voice_styles/M3.json` |
 
-`F1` / Mina is the default voice. The app pulls voice styles from
-`Supertone/supertonic-3` and loads them on demand, from `assets/voice_styles/`
-in development or from the Hugging Face CDN in production.
+`F1` / Mina is the default voice. The catalog lives in `app/domain/voices.js`.
 
 ### Model/runtime options
 
@@ -159,10 +156,23 @@ npm run build     # outputs to ./dist
 npm start         # serves ./dist on http://localhost:3000
 ```
 
-In production builds, the app fetches model weights from the Hugging Face CDN at
-runtime (`huggingface.co/Supertone/supertonic-3`), so a deployment does not have
-to ship the 380 MB of `.onnx` files. The CDN sets the CORS headers and long
-cache lifetimes this needs.
+In production builds, the app fetches model weights from the Hugging Face CDN
+(`huggingface.co/Supertone/supertonic-3`, pinned to one revision), so a
+deployment does not have to ship the 380 MB of `.onnx` files. The download
+starts when the visitor first converts text. It runs in 16 MB segments that are
+saved in Cache Storage one by one, so a cancel, a dropped connection, or a
+reload loses at most one segment. Later visits read the saved copy.
+
+To host the model yourself, set `VITE_MODEL_BASE` at build time to a URL that
+contains `onnx/` and `voice_styles/`. The server must answer HTTP range
+requests, and another origin must also be allowed by the `connect-src` rules in
+`app/index.html` and `vercel.json`.
+
+## Tests
+
+```bash
+npm test          # Node's built-in test runner, no model files needed
+```
 
 ## Deploying
 
@@ -210,9 +220,16 @@ Cross-Origin-Embedder-Policy: credentialless
 .
 ├── app/                  # Vite project root (the web app)
 │   ├── index.html
-│   ├── main.js           # UI + synthesis orchestration
-│   ├── helper.js         # Supertonic ONNX runtime helpers
+│   ├── main.js           # page state, connects the parts below
+│   ├── helper.js         # Supertonic inference, shared with the CLI
+│   ├── domain/           # rules without I/O: text, languages, voices, clips…
+│   ├── engine/           # Web Worker, its client, the model download
+│   ├── storage/          # IndexedDB clips, saved draft, text files
+│   ├── ui/               # voice picker, clip list, DOM helpers
+│   ├── i18n.js
 │   └── style.css
+├── bin/, cli/            # Node CLI
+├── test/                 # unit tests
 ├── assets/               # Model weights & voice styles (downloaded)
 │   ├── onnx/*.onnx
 │   ├── onnx/tts.json
@@ -234,20 +251,21 @@ Cross-Origin-Embedder-Policy: credentialless
 4. The vocoder synthesises 44.1 kHz, 16-bit PCM. The WAV file is built
    client-side and offered for playback / download.
 
-Every step runs locally. Your text and the generated audio never leave
-the device.
+In the browser this happens in a Web Worker, so the page stays responsive and
+any step can be cancelled. Your text and the generated audio never leave the
+device. Generated clips, the draft, and the model are stored in the browser; the
+page footer shows how much is stored and can delete the model.
 
 ## Troubleshooting
 
-- **"Loading model" stays forever**: open DevTools → Network. If the model
-  files (`.onnx`) 404, run `npm run assets` again.
+- **The model does not load in development**: open DevTools → Network. If the
+  model files (`.onnx`) 404, run `npm run assets` again.
 - **WebGPU disabled**: only recent Chrome, Edge, and Safari Tech Preview
-  support WebGPU. The app falls back to WebAssembly without saying so. That is
-  slower, but it works everywhere.
+  support WebGPU. The app falls back to WebAssembly and names the one in use next
+  to the convert button. That is slower, but it works everywhere.
 - **DOCX upload fails**: complex DOCX files with embedded objects may not
   parse cleanly. Save as plain `.txt` as a fallback.
-- **Korean / Japanese sound rushed**: drop "Speed" in Advanced options
-  to ~0.95.
+- **Korean / Japanese sound rushed**: drop "Speed" to ~0.95.
 
 ## License
 

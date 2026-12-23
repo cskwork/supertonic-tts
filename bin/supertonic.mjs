@@ -96,6 +96,7 @@ if (values.help) {
 
 // Top-level await is fine in ESM.
 const { resolveAssetsDir, ensureAssets, VOICE_CATALOG } = await import('../cli/assets.mjs');
+const { detectLang } = await import('../app/domain/languages.js');
 
 if (values['list-voices']) {
   for (const v of VOICE_CATALOG) {
@@ -140,14 +141,6 @@ async function getText() {
   }
   if (!process.stdin.isTTY) return await readStdin();
   return '';
-}
-
-// Light language sniffing: only used when --lang is omitted. Returns a code
-// supported by the underlying Supertonic text processor.
-function detectLang(text) {
-  if (/[가-힯]/.test(text)) return 'ko';
-  if (/[぀-ヿ]/.test(text)) return 'ja';
-  return 'en';
 }
 
 // Spawn a command and resolve true on clean exit, false on error / non-zero.
@@ -229,7 +222,6 @@ stderrLine(`[run] lang=${lang} voice=${voice} steps=${steps} speed=${speed}`);
 const startedAt = Date.now();
 
 try {
-  let lastStep = 0;
   await synthesize({
     text,
     lang,
@@ -245,7 +237,6 @@ try {
       // Carriage-return progress; finalize on last step.
       process.stderr.write(`\r[infer] step ${step}/${total}`);
       if (step === total) process.stderr.write('\n');
-      lastStep = step;
     }
   });
 } catch (err) {

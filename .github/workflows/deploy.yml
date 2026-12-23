@@ -32,6 +32,9 @@ jobs:
           CI: 'true'
         run: npm ci
 
+      - name: Test
+        run: npm test
+
       - name: Build for GitHub Pages
         env:
           VITE_BASE: /${{ github.event.repository.name }}/

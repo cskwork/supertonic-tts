@@ -1,4 +1,4 @@
-import { createReadStream, existsSync, statSync } from 'node:fs';
+import { createReadStream, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
@@ -6,6 +6,8 @@ import { defineConfig } from 'vite';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootAssetsDir = path.resolve(__dirname, 'assets');
 
+// Serves the local model files in development. Range requests are answered
+// because the app downloads the model in segments.
 function serveRootAssets() {
   return {
     name: 'serve-root-assets',
@@ -13,19 +15,30 @@ function serveRootAssets() {
       server.middlewares.use('/assets', (req, res, next) => {
         const urlPath = decodeURIComponent((req.url || '').split('?')[0]);
         const filePath = path.resolve(rootAssetsDir, `.${urlPath}`);
-
-        if (!filePath.startsWith(rootAssetsDir) || !existsSync(filePath)) {
+        const stat = filePath.startsWith(rootAssetsDir + path.sep)
+          && statSync(filePath, { throwIfNoEntry: false });
+        if (!stat || !stat.isFile()) {
           next();
           return;
         }
 
-        const stat = statSync(filePath);
-        if (!stat.isFile()) {
-          next();
+        const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '');
+        if (!range) {
+          res.setHeader('Content-Length', stat.size);
+          createReadStream(filePath).pipe(res);
           return;
         }
-
-        createReadStream(filePath).pipe(res);
+        const start = Number(range[1]);
+        const end = Math.min(Number(range[2]), stat.size - 1);
+        if (start > end) {
+          res.writeHead(416).end();
+          return;
+        }
+        res.writeHead(206, {
+          'Content-Length': end - start + 1,
+          'Content-Range': `bytes ${start}-${end}/${stat.size}`
+        });
+        createReadStream(filePath, { start, end }).pipe(res);
       });
     }
   };
@@ -52,6 +65,9 @@ export default defineConfig({
     target: 'esnext',
     outDir: '../dist',
     emptyOutDir: true
+  },
+  worker: {
+    format: 'es'
   },
   optimizeDeps: {
     exclude: ['onnxruntime-web']
