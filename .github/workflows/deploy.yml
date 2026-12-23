@@ -24,7 +24,8 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          # Recent Node 20 releases decode windows-1252 differently from browsers, which fails the text file tests
+          node-version: 22
           cache: npm
 
       - name: Install dependencies
