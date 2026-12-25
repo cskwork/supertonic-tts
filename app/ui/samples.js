@@ -26,6 +26,11 @@ export const SAMPLES = {
   }
 };
 
+/** The recorded `preview` text. scripts/make-voice-samples.mjs makes the files. */
+export function voiceSampleUrl(lang, voiceId) {
+  return new URL(`./voice-samples/${lang}-${voiceId}.mp3`, import.meta.url).href;
+}
+
 /** Position of `text` among the samples of `lang`, or -1 when it is the user's own. */
 export function sampleIndex(text, lang) {
   return SAMPLES[lang]?.presets.indexOf(text.trim()) ?? -1;

@@ -5,8 +5,9 @@ import { SPEED, STEPS, clampNumber } from './domain/draft.js';
 import { AVAILABLE_LANGS, suggestLang } from './domain/languages.js';
 import { MODEL_FILES, totalBytes } from './domain/model-files.js';
 import { describeAction, synthesisFraction } from './domain/progress.js';
-import { formatMegabytes } from './domain/clips.js';
+import { compareWithClip, formatMegabytes } from './domain/clips.js';
 import { chunkLimit, chunkText, isSpeakable } from './domain/text.js';
+import { findVoice } from './domain/voices.js';
 import { createEngine } from './engine/client.js';
 import { applyDom, getLocale, languageName, setLocale, t } from './i18n.js';
 import { createClipsDb } from './storage/clips-db.js';
@@ -14,7 +15,7 @@ import { loadDraft, saveDraft } from './storage/draft-store.js';
 import { readTextFile } from './storage/read-text-file.js';
 import { createClipList } from './ui/clip-list.js';
 import { $, el } from './ui/dom.js';
-import { SAMPLES, sampleIndex } from './ui/samples.js';
+import { SAMPLES, sampleIndex, voiceSampleUrl } from './ui/samples.js';
 import { createVoicePicker } from './ui/voice-picker.js';
 
 const PREVIEW_SETTINGS = { steps: 6, speed: 1.05, silence: 0.2 };
@@ -26,11 +27,11 @@ const engine = createEngine({ onReset: () => refreshModelStatus().then(renderDoc
 const clipsDb = createClipsDb();
 
 const draft = loadDraft();
-draft.text ??= SAMPLES[draft.lang]?.presets[0] ?? '';
+draft.text ??= '';
 
 const state = {
   model: { status: 'checking', savedBytes: 0, totalBytes: totalBytes(MODEL_FILES), backend: null, persisted: true },
-  job: null, // { phase, cancelling, fraction, startedAt, startFraction, controller, chunk, chunks, savedBytes }
+  job: null, // { phase, cancelling, fraction, startedAt, startFraction, controller, chunk, chunks, savedBytes, voiceId }
   error: null, // { key, params }
   unsupported: [],
   clips: [],
@@ -45,6 +46,8 @@ const dom = {
   langNotice: $('#langNotice'),
   langSelect: $('#langSelect'),
   presets: $('#presets'),
+  tags: $('#tags'),
+  clearText: $('#clearText'),
   fileInput: $('#fileInput'),
   steps: $('#totalStep'),
   speed: $('#speed'),
@@ -52,6 +55,7 @@ const dom = {
   speedValue: $('#speedVal'),
   dock: $('#dock'),
   status: $('#dockStatus'),
+  hearClip: $('#hearClip'),
   detail: $('#dockDetail'),
   bar: $('#dockBar'),
   error: $('#errorMsg'),
@@ -61,6 +65,7 @@ const dom = {
   library: $('#output'),
   emptyLibrary: $('#emptyLibrary'),
   clearClips: $('#clearClips'),
+  clipsNote: $('#clipsNote'),
   modelStorage: $('#modelStorage'),
   forgetModel: $('#forgetModel'),
   clipStorage: $('#clipStorage'),
@@ -76,7 +81,7 @@ const clipList = createClipList($('#clips'), {
 const voicePicker = createVoicePicker($('#voiceGrid'), {
   onSelect: (voiceId) => {
     draft.voiceId = voiceId;
-    persistDraft();
+    draftChanged();
     voicePicker.update({ voiceId });
   },
   onPreview: togglePreview
@@ -94,7 +99,6 @@ function renderAll() {
   renderEditor();
   renderSettings();
   voicePicker.render();
-  renderDock();
   renderLibrary();
 }
 
@@ -113,6 +117,9 @@ function renderLanguages() {
   const isOther = !MAIN_LANGS.includes(draft.lang);
   dom.langSelect.value = isOther ? draft.lang : '';
   dom.langSelect.classList.toggle('is-active', isOther);
+  dom.presets.replaceChildren(...(SAMPLES[draft.lang]?.presets ?? []).map((preset, i) => el('button', {
+    class: 'chip', type: 'button', title: preset, onclick: () => replaceText(preset)
+  }, t('preset_label', { n: i + 1 }))));
 }
 
 function renderEditor() {
@@ -125,9 +132,9 @@ function renderEditor() {
     ? t('char_count_ko', { chars: text.length.toLocaleString() })
     : t('char_count_en', { words: words.toLocaleString(), chars: text.length.toLocaleString() });
 
-  dom.presets.replaceChildren(...(SAMPLES[lang]?.presets ?? []).map((preset, i) => el('button', {
-    class: 'chip', type: 'button', title: preset, onclick: () => replaceText(preset)
-  }, t('preset_label', { n: i + 1 }))));
+  // Examples help until there is own writing; expressions need text around them.
+  dom.charCount.hidden = dom.clearText.hidden = dom.tags.hidden = !text;
+  dom.presets.hidden = Boolean(text.trim()) && !isSample(text);
 
   const suggested = suggestLang(text, lang);
   dom.langNotice.hidden = !suggested;
@@ -144,7 +151,7 @@ function renderSettings() {
   dom.steps.value = draft.steps;
   dom.speed.value = draft.speed;
   dom.stepsValue.textContent = draft.steps;
-  dom.speedValue.textContent = `${draft.speed.toFixed(2)}x`;
+  dom.speedValue.textContent = t('clip_speed', { speed: draft.speed.toFixed(2) });
 }
 
 function renderDock() {
@@ -154,15 +161,21 @@ function renderDock() {
     saved: formatMegabytes(job?.savedBytes ?? model.savedBytes),
     total: formatMegabytes(model.totalBytes),
     chunk: (job?.chunk ?? 0) + 1,
-    chunks: job?.chunks ?? 1,
-    backend: model.backend === 'webgpu' ? 'WebGPU' : 'WebAssembly'
+    chunks: job?.chunks ?? 1
   };
-  const ready = action.kind === 'ready' && !model.backend ? 'saved' : action.kind;
-  dom.dock.dataset.kind = action.kind;
-  dom.status.textContent = t(job?.cancelling ? 'dock_cancelling' : `dock_${ready}`, params);
+  const kind = action.kind === 'ready'
+    ? { same: 'done', settings: 'changed' }[compareWithClip(draft, state.clips[0])] ?? 'ready'
+    : action.kind;
+  dom.dock.dataset.kind = kind;
+  dom.hearClip.hidden = kind !== 'done';
+  dom.status.textContent = t(job?.cancelling ? 'dock_cancelling' : `dock_${kind}`, params);
 
   const details = [];
   if (action.secondsLeft != null && !job?.cancelling) details.push(timeLeft(action.secondsLeft));
+  // A running synthesis keeps the voice it started with; until then the choice still counts.
+  if (kind !== 'done' && kind !== 'checking' && !job?.cancelling) {
+    details.push(t('dock_voice', { name: findVoice(job?.voiceId ?? draft.voiceId).label }));
+  }
   if (!action.busy && !model.persisted) details.push(t('model_not_persisted'));
   if (!action.busy && state.unsupported.length > 0) {
     details.push(t('unsupported_characters', { chars: state.unsupported.slice(0, 12).join(' ') }));
@@ -178,14 +191,18 @@ function renderDock() {
 
   dom.generate.hidden = action.busy;
   dom.generate.disabled = action.kind === 'checking';
-  dom.generateLabel.textContent = t({ absent: 'btn_download_speak', resume: 'btn_resume_speak' }[action.kind] ?? 'btn_speak');
+  dom.generateLabel.textContent = t({
+    absent: 'btn_download_speak', resume: 'btn_resume_speak', done: 'btn_speak_again', changed: 'btn_speak_changed'
+  }[kind] ?? 'btn_speak');
   dom.cancel.hidden = !action.busy;
   // Not `disabled`, which would drop keyboard focus.
   dom.cancel.setAttribute('aria-disabled', String(Boolean(job?.cancelling)));
-  voicePicker.update({ disabled: action.busy });
 
   dom.modelStorage.textContent = model.savedBytes > 0
-    ? t('storage_model', { size: formatMegabytes(model.savedBytes) })
+    ? t(model.backend ? 'storage_model_running' : 'storage_model', {
+      size: formatMegabytes(model.savedBytes),
+      backend: model.backend === 'webgpu' ? 'WebGPU' : 'WebAssembly'
+    })
     : t('storage_model_none');
   dom.forgetModel.hidden = model.savedBytes === 0;
   dom.forgetModel.disabled = action.busy;
@@ -195,10 +212,12 @@ function renderLibrary() {
   clipList.render(state.clips);
   dom.emptyLibrary.hidden = state.clips.length > 0;
   dom.clearClips.hidden = state.clips.length < 2;
+  dom.clipsNote.hidden = state.clips.length === 0;
   const bytes = state.clips.reduce((sum, clip) => sum + clip.wav.size, 0);
   dom.clipStorage.textContent = t(state.clipsReadable && state.unsavedClips.size === 0 ? 'storage_clips' : 'storage_clips_unsaved', {
     count: state.clips.length, size: formatMegabytes(bytes)
   });
+  renderDock(); // it speaks about the newest clip
 }
 
 function timeLeft(seconds) {
@@ -210,25 +229,32 @@ function timeLeft(seconds) {
 /* ================== Editor ================== */
 
 let draftTimer = 0;
-function persistDraft() {
+function draftChanged() {
   clearTimeout(draftTimer);
   draftTimer = setTimeout(() => saveDraft(draft), 300);
+  renderDock();
 }
+
+const isSample = (text) => MAIN_LANGS.some((lang) => sampleIndex(text, lang) >= 0);
 
 /** Swap the whole text. The visitor's own writing can always be brought back. */
 function replaceText(text) {
-  const wasOwnText = draft.text.trim() && !MAIN_LANGS.some((lang) => sampleIndex(draft.text, lang) >= 0);
+  const wasOwnText = draft.text.trim() && !isSample(draft.text);
   // The language belongs to the text, so an undo brings back both.
   replaceDraft({ text, lang: draft.lang }, wasOwnText && draft.text !== text);
+}
+
+function clearText() {
+  replaceText('');
+  dom.text.focus();
 }
 
 /** Change several draft fields at once. Undo restores exactly those fields. */
 function replaceDraft(next, offerUndo) {
   const previous = Object.fromEntries(Object.keys(next).map((key) => [key, draft[key]]));
   applyDraft(next);
-  dom.text.focus();
   if (!offerUndo) return;
-  showToast(t('text_replaced'), () => {
+  showToast(t(next.text ? 'text_replaced' : 'text_cleared'), () => {
     const current = { text: draft.text, lang: draft.lang };
     applyDraft(previous);
     // Anything typed since the swap must not vanish with it.
@@ -247,7 +273,8 @@ function applyDraft(next) {
 function setText(text) {
   draft.text = text;
   if (dom.text.value !== text) dom.text.value = text;
-  persistDraft();
+  if (state.error?.key === 'error_no_text' && isSpeakable(text)) state.error = null;
+  draftChanged();
   renderEditor();
 }
 
@@ -257,7 +284,7 @@ function setLang(lang) {
   // An untouched sample follows the language, so Korean text is never read as English.
   if (sample >= 0 && SAMPLES[lang]) setText(SAMPLES[lang].presets[sample]);
   stopPreview();
-  persistDraft();
+  draftChanged();
   renderLanguages();
   renderEditor();
 }
@@ -276,6 +303,7 @@ function reuseClip(clip) {
   const { text, lang, voiceId, steps, speed } = clip;
   const next = { text, lang, voiceId, steps, speed };
   replaceDraft(next, Object.keys(next).some((key) => draft[key] !== next[key]));
+  dom.text.focus({ preventScroll: true });
   dom.text.scrollIntoView({ block: 'center' });
 }
 
@@ -334,6 +362,7 @@ async function generateSpeech() {
   }
   stopPreview();
   clipList.pause();
+  clipList.allowSound();
   state.error = null;
   state.unsupported = [];
 
@@ -343,7 +372,8 @@ async function generateSpeech() {
   const buttonHadFocus = document.activeElement === dom.generate;
   state.job = { phase: 'prepare', controller, startedAt: performance.now() };
   renderDock();
-  if (buttonHadFocus) dom.cancel.focus();
+  // The bar is always in view. Scrolling to it would take the text away.
+  if (buttonHadFocus) dom.cancel.focus({ preventScroll: true });
   if (state.model.status === 'absent') navigator.storage?.persist?.().catch(() => {});
 
   try {
@@ -355,6 +385,7 @@ async function generateSpeech() {
       state.error = { key: 'error_no_text' };
       return;
     }
+    state.job.voiceId = voiceId;
     const result = await engine.synthesize({ text, lang, voiceId, steps, speed, silence: CHUNK_PAUSE_SEC }, options);
     state.unsupported = result.unsupported;
     await addClip({
@@ -376,7 +407,7 @@ async function generateSpeech() {
     const cancelHadFocus = document.activeElement === dom.cancel;
     state.job = null;
     renderDock();
-    if (cancelHadFocus) dom.generate.focus();
+    if (cancelHadFocus) dom.generate.focus({ preventScroll: true });
   }
 }
 
@@ -418,56 +449,55 @@ function stopPreview() {
   voicePicker.update({ preview: null });
 }
 
-function previewText() {
-  const sample = SAMPLES[draft.lang]?.preview;
-  if (sample) return sample;
-  // No ready-made sample in this language: read the start of the visitor's text.
-  return chunkText(draft.text, Math.min(100, chunkLimit(draft.lang)))[0] ?? '';
+/** Languages without a recorded sample: read the start of the visitor's text. */
+async function renderPreview(voiceId, lang, signal) {
+  const text = chunkText(draft.text, Math.min(100, chunkLimit(lang)))[0] ?? '';
+  const key = JSON.stringify([voiceId, lang, text]);
+  if (previewUrls.has(key)) return previewUrls.get(key);
+  // Another tab may have deleted the saved model. A preview never downloads it.
+  if (isSpeakable(text) && !state.job) await refreshModelStatus();
+  signal.throwIfAborted();
+  if (!isSpeakable(text) || state.job || (state.model.status !== 'ready' && !state.model.backend)) {
+    // The voice still sounds like itself in the language of the page.
+    return voiceSampleUrl(getLocale(), voiceId);
+  }
+  // Returns at once while the model is loaded, and rebuilds it after a failure.
+  await loadModel({ signal });
+  renderDock();
+  const { wav } = await engine.synthesize({ text, lang, voiceId, ...PREVIEW_SETTINGS }, { signal });
+  previewUrls.set(key, URL.createObjectURL(new Blob([wav], { type: 'audio/wav' })));
+  return previewUrls.get(key);
 }
 
 let previewingVoice = null;
 async function togglePreview(voiceId) {
   const wasActive = previewController !== null && previewingVoice === voiceId;
   stopPreview();
-  if (wasActive || state.job) return;
+  if (wasActive) return;
 
   const { lang } = draft;
-  const text = previewText();
-  if (!isSpeakable(text)) return setError({ key: 'error_no_text' });
-  if (state.model.status !== 'ready') return setError({ key: 'error_preview_needs_model' });
-
+  const recorded = SAMPLES[lang] ? voiceSampleUrl(lang, voiceId) : null;
   setError(null);
   clipList.pause();
   const controller = new AbortController();
   previewController = controller;
   previewingVoice = voiceId;
   voicePicker.update({ preview: { voiceId, phase: 'loading' } });
-  const key = JSON.stringify([voiceId, lang, text]);
   try {
-    if (!previewUrls.has(key)) {
-      const options = { signal: controller.signal };
-      // Another tab may have deleted the saved model. A preview never downloads it.
-      await refreshModelStatus();
-      if (controller.signal.aborted) return;
-      if (state.model.status !== 'ready' && !state.model.backend) {
-        stopPreview();
-        setError({ key: 'error_preview_needs_model' });
-        return;
-      }
-      // Returns at once while the model is loaded, and rebuilds it after a failure.
-      await loadModel(options);
-      renderDock();
-      const { wav } = await engine.synthesize({ text, lang, voiceId, ...PREVIEW_SETTINGS }, options);
-      previewUrls.set(key, URL.createObjectURL(new Blob([wav], { type: 'audio/wav' })));
-    }
+    const url = recorded ?? await renderPreview(voiceId, lang, controller.signal);
     if (controller.signal.aborted) return;
-    previewAudio.src = previewUrls.get(key);
-    voicePicker.update({ preview: { voiceId, phase: 'playing' } });
+    previewAudio.src = url;
     await previewAudio.play();
+    if (controller.signal.aborted) return;
+    voicePicker.update({ preview: { voiceId, phase: 'playing' } });
   } catch (error) {
     if (controller.signal.aborted) return;
     stopPreview();
     console.error(error);
+    if (recorded) {
+      setError({ key: 'error_sample' });
+      return;
+    }
     await refreshModelStatus();
     setError(errorFor(error, 'error_preview'));
   }
@@ -519,9 +549,9 @@ function showToast(message, onUndo) {
     clearTimeout(toastTimer);
     dom.toast.replaceChildren();
   };
-  dom.toast.replaceChildren(el('span', {}, message), onUndo
-    ? el('button', { class: 'text-btn', type: 'button', onclick: () => { hide(); onUndo(); } }, t('undo'))
-    : null);
+  const undo = onUndo
+    && el('button', { class: 'text-btn', type: 'button', onclick: () => { hide(); onUndo(); } }, t('undo'));
+  dom.toast.replaceChildren(el('span', {}, message), ...(undo ? [undo] : []));
   toastTimer = setTimeout(hide, TOAST_MS);
 }
 
@@ -529,6 +559,16 @@ function showToast(message, onUndo) {
 
 function wireEvents() {
   dom.text.addEventListener('input', () => setText(dom.text.value));
+  // Typing or pasting into an untouched example replaces it. A click moves the
+  // caret after focus, so the first click selects once more.
+  let justFocused = false;
+  const selectSample = () => { if (isSample(dom.text.value)) dom.text.select(); };
+  dom.text.addEventListener('focus', () => { justFocused = true; selectSample(); });
+  dom.text.addEventListener('click', () => {
+    if (justFocused && dom.text.selectionStart === dom.text.selectionEnd) selectSample();
+    justFocused = false;
+  });
+  dom.clearText.addEventListener('click', clearText);
   document.addEventListener('keydown', (event) => {
     if (event.isComposing || event.repeat) return;
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
@@ -549,13 +589,14 @@ function wireEvents() {
       dom.text.setRangeText(button.dataset.tag, selectionEnd, selectionEnd, 'end');
       dom.text.focus();
       setText(dom.text.value);
+      showToast(t(`tag_hint_${button.dataset.tag.slice(1, -1)}`));
     });
   });
 
   for (const [input, key, range] of [[dom.steps, 'steps', STEPS], [dom.speed, 'speed', SPEED]]) {
     input.addEventListener('input', () => {
       draft[key] = clampNumber(input.value, range);
-      persistDraft();
+      draftChanged();
       renderSettings();
     });
   }
@@ -584,8 +625,17 @@ function wireEvents() {
 
   dom.generate.addEventListener('click', generateSpeech);
   dom.cancel.addEventListener('click', cancelJob);
+  dom.hearClip.addEventListener('click', () => clipList.play(state.clips[0]));
   dom.clearClips.addEventListener('click', () => removeClips(state.clips));
   dom.forgetModel.addEventListener('click', forgetModel);
+  $('#copyCli').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText($('#cliCommands').textContent);
+      showToast(t('cli_copied'));
+    } catch {
+      showToast(t('cli_copy_failed'));
+    }
+  });
 
   document.querySelectorAll('.locale-opt').forEach((button) => {
     button.addEventListener('click', () => setLocale(button.dataset.locale));
