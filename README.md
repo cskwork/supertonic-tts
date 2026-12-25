@@ -7,7 +7,10 @@ A text-to-speech project built on
   paste-or-open input (`.txt` / `.docx`), and a list of everything you
   generated with WAV download. Runs in your browser on WebGPU or WebAssembly.
 - **CLI.** `supertonic-tts "hello"` from any terminal on macOS, Windows, or
-  Linux. Install globally with `npm`. Native ONNX runtime, no GPU required.
+  Linux. [Install it from this repository](#cli). Native ONNX runtime, no GPU
+  required.
+
+App code is MIT, the voice model is OpenRAIL-M: see [License](#license).
 
 No accounts, no API keys, no cloud round-trips.
 
@@ -15,7 +18,8 @@ No accounts, no API keys, no cloud round-trips.
 
 - **31 speech languages**, plus a tag for "not specified". Korean, English, and
   Japanese have sample text; the interface itself is in Korean and English
-- **6 voice styles** with preview
+- **6 voice styles** with recorded samples that play before the model is
+  downloaded
 - **One model download** that starts only when you ask for it, shows real
   progress and time left, can be cancelled, and continues where it stopped
 - **Long text**: split at natural pauses, with overall progress and cancel
@@ -34,8 +38,12 @@ Language tags: `en`, `ko`, `ja`, `ar`, `bg`, `cs`, `da`, `de`, `el`, `es`,
 `ro`, `ru`, `sk`, `sl`, `sv`, `tr`, `uk`, `vi`, and `na` (not specified). They
 are defined in `app/domain/languages.js` and work in the web app and the CLI.
 
-Korean, English, and Japanese also have sample text in `app/ui/samples.js`. In
-any other language the voice preview reads the start of your own text.
+Korean, English, and Japanese also have sample text in `app/ui/samples.js` and
+one recorded sample per voice in `app/ui/voice-samples/`. After changing a
+`preview` text, record the files again with
+`node scripts/make-voice-samples.mjs` (needs the local model and `ffmpeg`). In
+any other language the voice preview reads the start of your own text once the
+model is downloaded, and plays the recorded sample until then.
 
 ### Voice styles
 
@@ -64,18 +72,30 @@ You can pair any voice style with any supported TTS language tag.
 
 ## CLI
 
-A standalone Node CLI ships in this package. Install once and run from any
+A standalone Node CLI ships in this repository. Install once and run from any
 directory. Two equivalent commands are exposed: short (`supertts`) and full
 (`supertonic-tts`).
 
-```bash
-# global install — Windows, macOS, Linux
-npm install -g supertonic-tts
+The package is not on the npm registry, so install it from a clone. You need Git
+and Node.js 18.3 or later. The commands are the same on Windows, macOS, and
+Linux:
 
+```bash
+git clone https://github.com/cskwork/supertonic-tts
+cd supertonic-tts
+npm ci --omit=dev     # dependencies and the ~380 MB voice model
+npm install -g .      # puts supertts on your PATH
+```
+
+Keep the folder: the installed commands run from it. To update, run `git pull`
+and `npm ci --omit=dev` there. To remove, run `npm rm -g supertonic-tts` and
+delete the folder.
+
+```bash
 # simplest form — positional text, auto-detects KO/JA/EN
 supertts "Hello from Supertonic!"
 supertts "안녕하세요"
-supertts "こんにちは" --voice M1
+supertts "こんにちは" --voice M1     # Aiden; names are in the table above
 
 # explicit flags
 supertts -t "Hi there" -o hi.wav --voice F2
@@ -83,8 +103,10 @@ supertts -f input.txt --lang ko -o out.wav
 echo "piped text" | supertts -o piped.wav
 ```
 
-On the first synth, model assets (~380 MB) are auto-downloaded from Hugging
-Face into a platform-appropriate user cache:
+`npm ci` puts the model in the `assets/` folder of the clone, and the CLI uses
+it from there. If it is missing (for example after
+`SKIP_ASSET_DOWNLOAD=1 npm ci`), the first synth downloads it from Hugging Face
+into a user cache instead:
 
 | Platform | Default assets directory |
 | --- | --- |
@@ -103,7 +125,7 @@ without synthesizing via `supertonic-tts --download`.
 | `-f, --file <p>` | — | read text from a `.txt` file |
 | `-o, --out <p>`  | `./out-<timestamp>.wav` | output WAV path |
 | `-l, --lang <c>` | auto | language tag (auto-detects ko/ja/en; see `--list-langs`) |
-| `-v, --voice <id>` | `F1` | voice id: `F1`–`F3`, `M1`–`M3` |
+| `-v, --voice <id>` | `F1` | voice id: `F1`–`F3`, `M1`–`M3` ([names](#voice-styles)) |
 | `-s, --speed <n>` | `1.05` | 0.7 – 1.8 |
 | `--steps <n>` | `8` | quality steps 4 – 16 |
 | `--silence <s>` | `0.3` | inter-chunk pause (sec) |
@@ -262,12 +284,22 @@ page footer shows how much is stored and can delete the model.
   model files (`.onnx`) 404, run `npm run assets` again.
 - **WebGPU disabled**: only recent Chrome, Edge, and Safari Tech Preview
   support WebGPU. The app falls back to WebAssembly and names the one in use next
-  to the convert button. That is slower, but it works everywhere.
+  to the model size at the bottom of the page. That is slower, but it works everywhere.
 - **DOCX upload fails**: complex DOCX files with embedded objects may not
   parse cleanly. Save as plain `.txt` as a fallback.
 - **Korean / Japanese sound rushed**: drop "Speed" to ~0.95.
 
 ## License
 
-App code: MIT. Supertonic model weights are subject to
-[Supertone's license](https://huggingface.co/Supertone/supertonic-3).
+- **App code:** [MIT](LICENSE).
+- **Voice model** (Supertonic 3 weights, not part of this repository):
+  [OpenRAIL-M, full text](https://huggingface.co/Supertone/supertonic-3/blob/main/LICENSE).
+
+What the model license says about audio you make, in short:
+
+- It has no clause against commercial use, and the licensor claims no rights in
+  the output (section 6).
+- Attachment A lists forbidden uses. Among them: impersonating someone without
+  consent, and publishing generated content without saying that a machine made it.
+
+The license text decides, not this summary.

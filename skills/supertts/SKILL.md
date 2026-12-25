@@ -6,7 +6,7 @@ license: MIT
 
 # supertts: local TTS CLI
 
-`supertts` (alias: `supertonic-tts`) is a globally installable Node CLI that
+`supertts` (alias: `supertonic-tts`) is a Node CLI, installed from its repository, that
 turns text into a 44.1 kHz mono WAV file using the on-device Supertonic 3 ONNX
 model. Synthesis is fully local: no API key, no network call after the model
 weights are cached.
@@ -18,16 +18,18 @@ supertts --list-voices
 ```
 
 If that command is missing, ask the user to install (Windows / macOS / Linux,
-requires Node >= 18.3):
+requires Git and Node >= 18.3). The package is not on the npm registry, so
+`npm install -g supertonic-tts` and `npx supertonic-tts` do not work:
 
 ```bash
-npm install -g supertonic-tts
+git clone https://github.com/cskwork/supertonic-tts
+cd supertonic-tts
+npm ci --omit=dev
+npm install -g .
 ```
 
-The first synthesis downloads ~380 MB of model weights to a platform-specific
-cache; subsequent runs reuse it and are fast. `npx supertonic-tts ...` also
-works without a global install. Reserve it for that case, since npx runs the
-package's `postinstall`, which pulls those weights up front.
+`npm ci` also downloads ~380 MB of model weights into the clone, once. The
+installed commands run from that folder, so it has to stay where it is.
 
 ## Common invocations
 
@@ -102,7 +104,7 @@ Chinese (`zh`) is **not** supported by the underlying Supertonic 3 model.
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `error: no input text` | nothing piped, no `-t`, no positional | pass text |
-| Hangs on first run | downloading 380 MB of weights | wait, or run `supertts --download` first |
+| Hangs on first run | the weights were missing, so 380 MB is downloading | wait, or run `supertts --download` first |
 | `unsupported language` | typo in `--lang` | run `supertts --list-langs` |
 | `unknown voice` | bad `--voice` value | use `F1-F3`, `M1-M3` |
 | Garbled pronunciation for Korean | text was only ASCII transliteration | pass actual Hangul, or use `--lang ko` explicitly |

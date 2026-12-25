@@ -2,6 +2,7 @@
   "name": "supertonic-tts",
   "version": "0.1.0",
   "description": "Local Supertonic 3 text-to-speech: web app (WebGPU/WASM) + cross-platform CLI",
+  "license": "MIT",
   "type": "module",
   "bin": {
     "supertts": "./bin/supertonic.mjs",

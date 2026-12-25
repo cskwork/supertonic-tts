@@ -37,6 +37,7 @@
             <button class="segment locale-opt" type="button" data-locale="ko" lang="ko" aria-pressed="true" aria-label="한국어">한</button>
             <button class="segment locale-opt" type="button" data-locale="en" lang="en" aria-pressed="false" aria-label="English">EN</button>
           </div>
+          <a class="topbar-link topbar-cli" href="#cli" data-i18n="topbar_cli">명령줄(CLI)</a>
           <a class="topbar-link" href="https://github.com/cskwork/supertonic-tts" target="_blank" rel="noreferrer noopener" data-i18n="topbar_source">소스 보기</a>
         </div>
       </div>
@@ -51,7 +52,11 @@
       <div class="workspace">
         <section class="panel editor" aria-labelledby="textTitle">
           <div class="editor-head">
-            <h2 id="textTitle" data-i18n="section_text">본문</h2>
+            <div class="editor-title">
+              <h2 id="textTitle" data-i18n="section_text">본문</h2>
+              <span id="charCount" class="char-count"></span>
+              <button id="clearText" class="text-btn" type="button" data-i18n="text_clear" hidden>모두 지우기</button>
+            </div>
             <div class="lang-row" role="group" data-i18n-aria-label="section_language" aria-label="언어">
               <div class="segmented">
                 <button class="segment" type="button" data-lang="ko" lang="ko" aria-pressed="true">한국어</button>
@@ -69,7 +74,7 @@
               spellcheck="false"
               aria-labelledby="textTitle"
               data-i18n-placeholder="text_placeholder"
-              placeholder="여기에 변환할 문장을 입력하거나 붙여넣으세요. .txt 또는 .docx 파일을 끌어다 놓아도 됩니다."
+              placeholder="여기를 누르고 읽을 글을 쓰거나 붙여넣으세요."
             ></textarea>
             <div class="dragover-hint" data-i18n="text_dragover">놓으면 본문에 불러옵니다</div>
           </div>
@@ -87,24 +92,29 @@
               <span data-i18n="file_pick_link">.txt / .docx 열기</span>
             </label>
             <div id="presets" class="chip-group" role="group" data-i18n-aria-label="presets_aria" aria-label="예시 문장"></div>
-            <div class="chip-group" role="group" data-i18n-aria-label="tags_aria" aria-label="커서 위치에 표현 넣기">
+            <div id="tags" class="chip-group" role="group" data-i18n-aria-label="tags_aria" aria-label="커서 위치에 표현 넣기">
               <button class="chip" type="button" data-tag="&lt;laugh&gt;"><span aria-hidden="true">+</span> <span data-i18n="tag_laugh">웃음</span></button>
               <button class="chip" type="button" data-tag="&lt;breath&gt;"><span aria-hidden="true">+</span> <span data-i18n="tag_breath">숨소리</span></button>
               <button class="chip" type="button" data-tag="&lt;sigh&gt;"><span aria-hidden="true">+</span> <span data-i18n="tag_sigh">한숨</span></button>
             </div>
-            <span id="charCount" class="char-count"></span>
           </div>
         </section>
 
         <section class="panel voices" aria-labelledby="voiceTitle">
           <h2 id="voiceTitle" data-i18n="section_voice">목소리</h2>
           <div id="voiceGrid" class="voice-list" role="radiogroup" aria-labelledby="voiceTitle"></div>
-          <div class="sliders">
+        </section>
+
+        <section class="panel settings" data-i18n-aria-label="section_settings" aria-label="속도와 품질">
+          <div class="setting">
             <label class="slider">
               <span data-i18n="advanced_speed">속도</span>
-              <output id="speedVal">1.05x</output>
-              <input id="speed" type="range" value="1.05" min="0.7" max="1.8" step="0.05" />
+              <output id="speedVal">1.05배속</output>
+              <input id="speed" type="range" value="1.05" min="0.7" max="1.8" step="0.05" aria-describedby="speedHint" />
             </label>
+            <p id="speedHint" class="hint" data-i18n="advanced_speed_hint">왼쪽으로 옮기면 천천히 읽습니다.</p>
+          </div>
+          <div class="setting">
             <label class="slider">
               <span data-i18n="advanced_quality">품질 (단계 수)</span>
               <output id="qualityVal">8</output>
@@ -118,6 +128,7 @@
           <div class="dock-info">
             <p id="errorMsg" class="dock-error" role="alert" hidden></p>
             <p id="dockStatus" class="dock-status" data-i18n="dock_checking">저장된 음성 모델을 확인하고 있습니다.</p>
+            <button id="hearClip" class="text-btn" type="button" data-i18n="dock_hear" hidden>음성 듣기</button>
             <progress id="dockBar" class="dock-bar" max="1" data-i18n-aria-label="dock_bar_aria" aria-label="진행률" hidden></progress>
             <p id="dockDetail" class="dock-detail"></p>
           </div>
@@ -135,11 +146,37 @@
           <button id="clearClips" class="text-btn" type="button" data-i18n="clips_clear" hidden>모두 삭제</button>
         </div>
         <p id="emptyLibrary" class="library-empty" data-i18n="output_empty">변환한 음성이 여기에 쌓입니다. 이 브라우저에만 저장되고, 새로고침해도 남아 있습니다.</p>
+        <p id="clipsNote" class="hint" data-i18n="clips_note" hidden>공개할 때는 기계가 만든 음성이라고 밝혀야 합니다.</p>
         <ul id="clips" class="clips"></ul>
       </section>
     </main>
 
     <footer class="footer">
+      <section id="cli" class="cli" aria-labelledby="cliTitle">
+        <div>
+          <h2 id="cliTitle" data-i18n="cli_title">명령줄(CLI)에서도 쓸 수 있습니다</h2>
+          <p data-i18n="cli_body">macOS, Windows, Linux 터미널에서 같은 목소리로 WAV 파일을 만듭니다. Node.js 18.3 이상과 Git이 필요하고, 설치할 때 음성 모델 약 380MB를 내려받습니다.</p>
+          <p class="cli-links">
+            <a href="https://github.com/cskwork/supertonic-tts#cli" target="_blank" rel="noreferrer noopener" data-i18n="cli_docs">사용법과 옵션 전체 보기</a>
+          </p>
+        </div>
+        <div class="cli-code">
+          <pre tabindex="0"><code id="cliCommands">git clone https://github.com/cskwork/supertonic-tts
+cd supertonic-tts
+npm ci --omit=dev
+npm install -g .
+supertts "안녕하세요" -o hello.wav</code></pre>
+          <button id="copyCli" class="chip" type="button" data-i18n="cli_copy">명령 복사</button>
+        </div>
+      </section>
+      <section class="license" aria-labelledby="licenseTitle">
+        <h2 id="licenseTitle" data-i18n="license_title">라이선스</h2>
+        <p>
+          <a href="https://github.com/cskwork/supertonic-tts#license" target="_blank" rel="noreferrer noopener" data-i18n="license_code">앱 코드: MIT</a>
+          <a href="https://huggingface.co/Supertone/supertonic-3/blob/main/LICENSE" target="_blank" rel="noreferrer noopener" data-i18n="license_model">음성 모델: OpenRAIL-M</a>
+        </p>
+        <p data-i18n="license_note">모델 라이선스에는 상업적 이용을 금지하는 조항이 없습니다. 다만 금지된 용도가 있고, 만든 음성을 공개할 때는 기계가 만든 음성이라고 밝혀야 합니다.</p>
+      </section>
       <section class="storage" aria-labelledby="storageTitle">
         <h2 id="storageTitle" data-i18n="storage_title">이 브라우저에 저장된 항목</h2>
         <p><span id="modelStorage"></span> <button id="forgetModel" class="text-btn" type="button" data-i18n="model_forget" hidden>모델 삭제</button></p>

@@ -1,11 +1,17 @@
 // The list of generated clips and its player. One <audio> element serves every
 // row, so starting a clip always stops the one before it.
 import { clipFileName, formatClock, waveformPath } from '../domain/clips.js';
+import { writeWavFile } from '../helper.js';
 import { findVoice } from '../domain/voices.js';
 import { getLocale, languageName, t } from '../i18n.js';
 import { el, icon, svg } from './dom.js';
 
 const LONG_TEXT = 90;
+
+/** A few silent samples as a WAV file. */
+function silence() {
+  return URL.createObjectURL(new Blob([writeWavFile(new Float32Array(64), 44100)], { type: 'audio/wav' }));
+}
 
 /**
  * @param onReuse  (clip) => void, load its text and settings into the editor
@@ -35,7 +41,7 @@ export function createClipList(root, { onReuse, onRemove, onPlay }) {
 
   function play(clip) {
     select(clip);
-    // Autoplay may be refused after a long wait. The row then simply stays paused.
+    // Playback may still be refused. The row then simply stays paused.
     audio.play().catch(() => syncRow(clip));
   }
 
@@ -108,7 +114,7 @@ export function createClipList(root, { onReuse, onRemove, onPlay }) {
       t('output_gen_stat', { seconds: clip.elapsedSec.toFixed(1) })
     ];
     const action = (name, label, props) => el(props.href ? 'a' : 'button',
-      { class: 'ghost-btn', ...(props.href ? {} : { type: 'button' }), ...props }, icon(name, 16), el('span', {}, label));
+      { class: name === 'download' ? 'chip' : 'ghost-btn', ...(props.href ? {} : { type: 'button' }), ...props }, icon(name, 16), el('span', {}, label));
 
     return el('li', { class: 'clip', 'data-clip-id': clip.id },
       el('button', { class: 'round-btn clip-play', type: 'button', onclick: () => toggle(clip) },
@@ -139,6 +145,7 @@ export function createClipList(root, { onReuse, onRemove, onPlay }) {
   }
 
   audio.addEventListener('play', () => {
+    if (!current) return; // the silent start of allowSound
     onPlay();
     followPlayback();
   });
@@ -154,6 +161,15 @@ export function createClipList(root, { onReuse, onRemove, onPlay }) {
   }
 
   return {
+    /**
+     * Call this inside a tap. Phones only let a page start sound later on an
+     * <audio> element that a tap has already started once.
+     */
+    allowSound() {
+      if (current) return;
+      audio.src = silence();
+      audio.play().catch(() => {});
+    },
     render(nextClips = clips) {
       clips = nextClips;
       forgetMissing();
